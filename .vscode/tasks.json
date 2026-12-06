@@ -1,0 +1,20 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Start Azurite",
+      "type": "shell",
+      "command": "docker compose -f infrastructure/docker-compose.yml up -d",
+      "problemMatcher": []
+    },
+    {
+      "label": "Start Azure Functions",
+      "type": "shell",
+      "command": "func start --verbose",
+      "options": {
+        "cwd": "${workspaceFolder}/src/ReportFunctions"
+      },
+      "problemMatcher": []
+    }
+  ]
+}

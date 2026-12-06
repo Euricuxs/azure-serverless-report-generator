@@ -1,0 +1,34 @@
+# Build output
+**/bin/
+**/obj/
+
+# Visual Studio Code
+.vscode/*
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/tasks.json
+
+# Local Azure Functions settings
+local.settings.json
+**/local.settings.json
+
+# User-specific files
+*.user
+*.suo
+.vs/
+
+# Test results
+TestResults/
+*.trx
+
+# Docker/Azurite local data
+infrastructure/.azurite/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local agent instructions
+AGENTS.md
+
+

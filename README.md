@@ -1,0 +1,186 @@
+# Azure Serverless Report Generator
+
+A small portfolio project for learning local, event-driven Azure Functions development with .NET 10. The project is intentionally in **setup phase**: it currently contains one health-check endpoint only. Report generation, queue processing, and blob uploads will be added in later iterations.
+
+## Project overview
+
+The initial milestone verifies that a .NET 10 isolated-worker Azure Functions app can run locally with Docker and Azurite, without an Azure subscription, cloud credentials, or paid services.
+
+### Technology stack
+
+- .NET 10 and C#
+- Azure Functions runtime v4
+- .NET isolated worker model
+- HTTP trigger
+- Docker Desktop and Docker Compose
+- Azurite for local Blob, Queue, and Table Storage emulation
+- NUnit and Moq for unit-test preparation
+- Visual Studio Code with the Azure Functions and C# tooling
+
+## Architecture
+
+```text
+HTTP GET /api/health
+        |
+        v
+Azure Functions v4 (.NET 10 isolated worker)
+        |
+        +-- local.settings.json -> UseDevelopmentStorage=true
+        |
+        +-- Azurite container
+             +-- Blob  : 10000
+             +-- Queue : 10001
+             +-- Table : 10002
+```
+
+There is no report-generation workflow yet. No queue trigger, blob binding, frontend, Azure resource, or deployment configuration is included in this setup phase.
+
+## Prerequisites
+
+Install or have available on Windows 11:
+
+- .NET 10 SDK
+- Azure Functions Core Tools v4
+- Docker Desktop
+- Visual Studio Code
+- Git (optional for source control)
+
+The repository setup was checked with .NET SDK `10.0.303`, Docker `29.5.3`, Docker Compose `v5.1.4`, and VS Code `1.149.0`. Azure Functions Core Tools was not available on the machine at setup time; install the stable v4 tooling before starting the Functions host.
+
+The recommended VS Code extensions are listed in `.vscode/extensions.json`:
+
+- Azure Functions (`ms-azuretools.vscode-azurefunctions`)
+- C# Dev Kit (`ms-dotnettools.csdevkit`)
+- Container Tools (`ms-azuretools.vscode-containers`)
+- Azurite (`Azurite.azurite`)
+
+## Installation and setup
+
+Open PowerShell in the repository root:
+
+```powershell
+# Confirm the .NET SDK
+ dotnet --version
+
+# Confirm Azure Functions Core Tools v4
+ func --version
+
+# Confirm Docker and Compose
+ docker --version
+ docker compose version
+```
+
+If `func` is not recognized, install the stable Azure Functions Core Tools v4 using the official Windows 64-bit installer or the npm method documented by Microsoft. Do not install the v5 preview. After installation, open a new PowerShell window and run `func --version` again.
+
+No Azure sign-in is needed for this project.
+
+## Start Azurite
+
+From the repository root:
+
+```powershell
+# Start the local storage emulator in the background
+docker compose -f infrastructure/docker-compose.yml up -d
+
+# Check the container status
+docker compose -f infrastructure/docker-compose.yml ps
+
+# Follow Azurite logs when troubleshooting
+docker compose -f infrastructure/docker-compose.yml logs -f azurite
+```
+
+The compose file uses the official `mcr.microsoft.com/azure-storage/azurite` image, binds all three standard service ports, listens on `0.0.0.0` inside the container, and keeps data in the named `azurite-data` Docker volume.
+
+To stop Azurite without deleting local data:
+
+```powershell
+docker compose -f infrastructure/docker-compose.yml down
+```
+
+## Run Azure Functions locally
+
+With Azurite running, start the Functions host in a second PowerShell window:
+
+```powershell
+Set-Location .\src\ReportFunctions
+func start --verbose
+```
+
+The local settings use:
+
+- `FUNCTIONS_WORKER_RUNTIME=dotnet-isolated`
+- `AzureWebJobsStorage=UseDevelopmentStorage=true`
+
+`local.settings.json` is ignored by Git. The safe, non-secret equivalent is checked in as `src/ReportFunctions/local.settings.json.example`.
+
+## Health endpoint
+
+With the Functions host running, call:
+
+```powershell
+Invoke-RestMethod -Method Get -Uri http://localhost:7071/api/health
+```
+
+Expected response:
+
+```json
+{
+  "status": "Healthy",
+  "application": "AzureServerlessReportGenerator",
+  "runtime": ".NET 10"
+}
+```
+
+The endpoint should return HTTP 200.
+
+## Build and test
+
+From the repository root:
+
+```powershell
+# Restore NuGet packages
+dotnet restore .\AzureServerlessReportGenerator.sln
+
+# Build all projects
+dotnet build .\AzureServerlessReportGenerator.sln --configuration Release --no-restore
+
+# Run unit tests
+dotnet test .\AzureServerlessReportGenerator.sln --configuration Release --no-build
+```
+
+## Visual Studio Code workflow
+
+1. Open the repository folder in VS Code.
+2. Install any recommended extensions shown by VS Code.
+3. Run the `Start Azurite` task from **Terminal > Run Task**.
+4. Start the Functions host with the `Start Azure Functions` task, or run `func start --verbose` in the Functions project folder.
+5. Use the Azure Functions extension to inspect the local function.
+6. Use **Run and Debug** with `Attach to .NET Isolated Function` to attach the debugger to the worker process.
+
+## Troubleshooting
+
+```powershell
+# See running containers
+docker ps
+
+# Inspect Azurite logs
+docker compose -f infrastructure/docker-compose.yml logs --tail=100 azurite
+
+# Check whether the storage ports are in use
+Get-NetTCPConnection -LocalPort 10000,10001,10002 -ErrorAction SilentlyContinue
+
+# Check Functions Core Tools
+func --version
+
+# Clean and rebuild generated .NET output
+dotnet clean .\AzureServerlessReportGenerator.sln
+dotnet restore .\AzureServerlessReportGenerator.sln
+dotnet build .\AzureServerlessReportGenerator.sln
+```
+
+If the Functions host reports storage-connection errors, confirm that the Azurite container is running and that ports `10000`, `10001`, and `10002` are available. The health endpoint itself does not use a Blob, Queue, or Table binding, but the local Functions host still expects `AzureWebJobsStorage` to be configured.
+
+## Local-only and cost statement
+
+This project currently runs locally only. It has **not** been deployed to Azure. It does not create Azure resources, require an Azure subscription, require cloud credentials, use a real storage account, or use paid services. Do not run `azd up`, Azure deployment commands, or infrastructure provisioning commands for this project.
+
