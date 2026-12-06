@@ -1,6 +1,4 @@
 using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using Azure.Storage.Queues;
 using NUnit.Framework;
 using ReportFunctions.Models;
@@ -10,25 +8,25 @@ namespace ReportFunctions.Tests;
 
 [TestFixture]
 [Category("Integration")]
+[NonParallelizable]
 public sealed class AzureQueueReportJobQueueIntegrationTests
 {
-    private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
+    [SetUp]
+    public async Task RequireAzuriteAsync()
     {
-        Converters = { new JsonStringEnumConverter() }
-    };
+        if (!await AzuriteTestSupport.IsQueueServiceAvailableAsync())
+        {
+            Assert.Ignore(
+                "Azurite Queue service is unavailable at 127.0.0.1:10001. Start it with " +
+                "docker compose -f infrastructure/docker-compose.yml up -d before running Integration tests.");
+        }
+    }
 
     [Test]
     public async Task EnqueueAsync_UsesBase64AndPersistsCompleteReportJob()
     {
-        var connectionString = "UseDevelopmentStorage=true";
         var queueName = $"phase1-test-{Guid.NewGuid():N}";
-        var rawQueueClient = new QueueClient(
-            connectionString,
-            queueName,
-            new QueueClientOptions
-            {
-                MessageEncoding = QueueMessageEncoding.None
-            });
+        var rawQueueClient = AzuriteTestSupport.CreateQueueClient(queueName, QueueMessageEncoding.None);
         var reportJob = new ReportJob
         {
             Id = Guid.NewGuid(),
@@ -41,7 +39,7 @@ public sealed class AzureQueueReportJobQueueIntegrationTests
 
         try
         {
-            var queue = new AzureQueueReportJobQueue(connectionString, queueName);
+            var queue = new AzureQueueReportJobQueue(AzuriteTestSupport.ConnectionString, queueName);
 
             await queue.EnqueueAsync(reportJob);
 
@@ -50,12 +48,11 @@ public sealed class AzureQueueReportJobQueueIntegrationTests
 
             var encodedMessage = receivedMessages.Value.Single().MessageText;
             var json = Encoding.UTF8.GetString(Convert.FromBase64String(encodedMessage));
-            var receivedJob = JsonSerializer.Deserialize<ReportJob>(json, SerializerOptions);
+            var receivedJob = ReportJobJsonSerializer.Deserialize(json);
 
-            Assert.That(receivedJob, Is.Not.Null);
             Assert.Multiple(() =>
             {
-                Assert.That(receivedJob!.Id, Is.EqualTo(reportJob.Id));
+                Assert.That(receivedJob.Id, Is.EqualTo(reportJob.Id));
                 Assert.That(receivedJob.ReportType, Is.EqualTo(reportJob.ReportType));
                 Assert.That(receivedJob.Status, Is.EqualTo(reportJob.Status));
                 Assert.That(receivedJob.CreatedAt, Is.EqualTo(reportJob.CreatedAt));

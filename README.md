@@ -154,6 +154,29 @@ dotnet build .\AzureServerlessReportGenerator.sln --configuration Release --no-r
 dotnet test .\AzureServerlessReportGenerator.sln --configuration Release --no-build
 ```
 
+## Test categories
+
+Unit tests do not require Azurite:
+
+```powershell
+dotnet test .\AzureServerlessReportGenerator.sln --configuration Release --no-restore --filter "Category!=Integration"
+```
+
+Integration tests require the local Azurite Queue service and the Azure Functions Core Tools v4:
+
+```powershell
+docker compose -f infrastructure/docker-compose.yml up -d
+
+dotnet test .\AzureServerlessReportGenerator.sln --configuration Release --no-restore --filter "Category=Integration"
+```
+
+The integration tests fail fast with a visible skip when Azurite is unavailable. They verify the Phase 1 queue producer and the Phase 2.1 `ProcessReportJob` Queue Trigger through the actual Functions host, including Base64 decoding, successful message removal, retries, and poison-queue routing. The Queue Trigger host test starts a temporary local Functions host and uses a bounded timeout.
+
+Stop Azurite when finished:
+
+```powershell
+docker compose -f infrastructure/docker-compose.yml down
+```
 ## Visual Studio Code workflow
 
 1. Open the repository folder in VS Code.

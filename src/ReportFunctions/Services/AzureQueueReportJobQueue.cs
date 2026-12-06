@@ -1,5 +1,3 @@
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using Azure.Storage.Queues;
 using ReportFunctions.Models;
 
@@ -8,11 +6,6 @@ namespace ReportFunctions.Services;
 public sealed class AzureQueueReportJobQueue : IReportJobQueue
 {
     public const string QueueName = "report-jobs";
-
-    private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
-    {
-        Converters = { new JsonStringEnumConverter() }
-    };
 
     private readonly QueueClient queueClient;
 
@@ -30,7 +23,7 @@ public sealed class AzureQueueReportJobQueue : IReportJobQueue
     {
         await queueClient.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
 
-        var message = JsonSerializer.Serialize(reportJob, SerializerOptions);
+        var message = ReportJobJsonSerializer.Serialize(reportJob);
         await queueClient.SendMessageAsync(message, cancellationToken: cancellationToken);
     }
 }
