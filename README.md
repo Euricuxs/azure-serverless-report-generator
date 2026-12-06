@@ -1,10 +1,10 @@
 # Azure Serverless Report Generator
 
-A small portfolio project for learning local, event-driven Azure Functions development with .NET 10. The project is intentionally in **setup phase**: it currently contains one health-check endpoint only. Report generation, queue processing, and blob uploads will be added in later iterations.
+A small portfolio project for learning local, event-driven Azure Functions development with .NET 10. Phase 1 contains a health-check endpoint and an initial report submission flow. Report processing and blob uploads will be added in later iterations.
 
 ## Project overview
 
-The initial milestone verifies that a .NET 10 isolated-worker Azure Functions app can run locally with Docker and Azurite, without an Azure subscription, cloud credentials, or paid services.
+The initial milestones verify that a .NET 10 isolated-worker Azure Functions app can run locally with Docker and Azurite, without an Azure subscription, cloud credentials, or paid services.
 
 ### Technology stack
 
@@ -14,7 +14,7 @@ The initial milestone verifies that a .NET 10 isolated-worker Azure Functions ap
 - HTTP trigger
 - Docker Desktop and Docker Compose
 - Azurite for local Blob, Queue, and Table Storage emulation
-- NUnit and Moq for unit-test preparation
+- NUnit and Moq for unit tests and Azurite integration tests
 - Visual Studio Code with the Azure Functions and C# tooling
 
 ## Architecture
@@ -33,7 +33,7 @@ Azure Functions v4 (.NET 10 isolated worker)
              +-- Table : 10002
 ```
 
-There is no report-generation workflow yet. No queue trigger, blob binding, frontend, Azure resource, or deployment configuration is included in this setup phase.
+Phase 1 accepts report submissions and enqueues report jobs. Queue processing, blob uploads, frontend components, Azure resources, and deployment configuration are intentionally deferred to later phases.
 
 ## Prerequisites
 
@@ -111,6 +111,12 @@ The local settings use:
 - `FUNCTIONS_WORKER_RUNTIME=dotnet-isolated`
 - `AzureWebJobsStorage=UseDevelopmentStorage=true`
 
+### Queue message contract
+
+Phase 1 sends report jobs to the `report-jobs` Azure Queue Storage queue. The queue client explicitly uses **Base64 message encoding**. The Azure Functions queue configuration in `host.json` also specifies `messageEncoding: "base64"` so the planned Phase 2 Queue Trigger uses the same contract.
+
+The application serializes the job payload as JSON and lets the Azure Storage SDK perform the Base64 encoding. Consumers must not Base64-encode the JSON a second time.
+
 `local.settings.json` is ignored by Git. The safe, non-secret equivalent is checked in as `src/ReportFunctions/local.settings.json.example`.
 
 ## Health endpoint
@@ -144,7 +150,7 @@ dotnet restore .\AzureServerlessReportGenerator.sln
 # Build all projects
 dotnet build .\AzureServerlessReportGenerator.sln --configuration Release --no-restore
 
-# Run unit tests
+# Run all tests (unit and Azurite integration tests)
 dotnet test .\AzureServerlessReportGenerator.sln --configuration Release --no-build
 ```
 
@@ -183,4 +189,3 @@ If the Functions host reports storage-connection errors, confirm that the Azurit
 ## Local-only and cost statement
 
 This project currently runs locally only. It has **not** been deployed to Azure. It does not create Azure resources, require an Azure subscription, require cloud credentials, use a real storage account, or use paid services. Do not run `azd up`, Azure deployment commands, or infrastructure provisioning commands for this project.
-
