@@ -7,15 +7,22 @@ namespace ReportFunctions.Functions;
 
 public sealed class ReportJobQueueTriggerFunction
 {
+    private readonly IReportCsvGenerator reportCsvGenerator;
     private readonly ILogger<ReportJobQueueTriggerFunction> logger;
 
-    public ReportJobQueueTriggerFunction(ILogger<ReportJobQueueTriggerFunction> logger)
+    public ReportJobQueueTriggerFunction(
+        IReportCsvGenerator reportCsvGenerator,
+        ILogger<ReportJobQueueTriggerFunction> logger)
     {
+        ArgumentNullException.ThrowIfNull(reportCsvGenerator);
+        ArgumentNullException.ThrowIfNull(logger);
+
+        this.reportCsvGenerator = reportCsvGenerator;
         this.logger = logger;
     }
 
     [Function("ProcessReportJob")]
-    public Task Run(
+    public async Task Run(
         [QueueTrigger(AzureQueueReportJobQueue.QueueName, Connection = "AzureWebJobsStorage")] string queueMessage,
         CancellationToken cancellationToken)
     {
@@ -45,15 +52,17 @@ public sealed class ReportJobQueueTriggerFunction
                 $"The report job message is invalid: {string.Join("; ", validationErrors)}");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+        var generatedReport = await reportCsvGenerator.GenerateAsync(reportJob, cancellationToken);
+
         logger.LogInformation(
-            "Received report job {ReportJobId} for report type {ReportType} with status {Status}, created at {CreatedAt}.",
+            "Generated report {ReportJobId} for report type {ReportType}: file {FileName}, content type {ContentType}, content length {ContentLength} bytes.",
             reportJob.Id,
             reportJob.ReportType,
-            reportJob.Status,
-            reportJob.CreatedAt);
+            generatedReport.FileName,
+            generatedReport.ContentType,
+            generatedReport.Content.Length);
 
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.CompletedTask;
     }
 }
-

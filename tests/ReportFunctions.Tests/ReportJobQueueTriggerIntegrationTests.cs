@@ -33,7 +33,7 @@ public sealed class ReportJobQueueTriggerIntegrationTests
         var reportJob = new ReportJob
         {
             Id = Guid.NewGuid(),
-            ReportType = "Integration-Sales",
+            ReportType = "Sales",
             Status = ReportJobStatus.Pending,
             CreatedAt = DateTimeOffset.UtcNow,
             CompletedAt = null
@@ -120,5 +120,3 @@ public sealed class ReportJobQueueTriggerIntegrationTests
     private static string EncodeBase64(string message) =>
         Convert.ToBase64String(Encoding.UTF8.GetBytes(message));
 }
-
-

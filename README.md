@@ -212,3 +212,11 @@ If the Functions host reports storage-connection errors, confirm that the Azurit
 ## Local-only and cost statement
 
 This project currently runs locally only. It has **not** been deployed to Azure. It does not create Azure resources, require an Azure subscription, require cloud credentials, use a real storage account, or use paid services. Do not run `azd up`, Azure deployment commands, or infrastructure provisioning commands for this project.
+
+## Phase 2.2: CSV generation
+
+The Queue Trigger now generates CSV content for the supported `Sales` report type after deserializing, normalizing, and validating a `ReportJob`. Phase 2.2 uses deterministic in-memory sample data and keeps the generated output in memory as a storage-neutral `GeneratedReport` containing a deterministic file name, `text/csv; charset=utf-8` content type, and UTF-8 bytes.
+
+The sample Sales dataset contains `OrderId`, `OrderDate`, `Customer`, `Product`, `Quantity`, `UnitPrice`, and `Total` columns. CSV output uses CRLF record endings, UTF-8 without a BOM, invariant date and number formatting, empty fields for null values, and RFC-style quoting for commas, quotes, and embedded line breaks.
+
+Unsupported report types fail processing and remain subject to the existing Queue Trigger retry and poison-queue behavior. Blob Storage upload, report status persistence, and download APIs remain deferred to Phase 2.3 or later.

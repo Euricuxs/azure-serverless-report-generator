@@ -21,4 +21,8 @@ builder.Services.AddSingleton<IReportJobQueue>(serviceProvider =>
     return new AzureQueueReportJobQueue(connectionString);
 });
 
+builder.Services.AddSingleton<IReportDataProvider, SalesReportDataProvider>();
+builder.Services.AddSingleton<CsvSerializer>();
+builder.Services.AddSingleton<IReportCsvGenerator, ReportCsvGenerator>();
+
 builder.Build().Run();
