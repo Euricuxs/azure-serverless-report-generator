@@ -1,6 +1,6 @@
 # Azure Serverless Report Generator
 
-A small portfolio project for learning local, event-driven Azure Functions development with .NET 10. Phase 1 contains a health-check endpoint and an initial report submission flow. Report processing and blob uploads will be added in later iterations.
+A small portfolio project for learning local, event-driven Azure Functions development with .NET 10. The current implementation accepts report requests, processes them through Azure Queue Storage, generates deterministic CSV output, and stores the generated reports in Azure Blob Storage.
 
 ## Project overview
 
@@ -33,7 +33,7 @@ Azure Functions v4 (.NET 10 isolated worker)
              +-- Table : 10002
 ```
 
-Phase 1 accepts report submissions and enqueues report jobs. Queue processing, blob uploads, frontend components, Azure resources, and deployment configuration are intentionally deferred to later phases.
+The current pipeline accepts report submissions, enqueues report jobs, generates deterministic CSV reports, and stores them in Blob Storage. Frontend components, Azure resources, and deployment configuration remain intentionally out of scope.
 
 ## Prerequisites
 
@@ -109,11 +109,13 @@ func start --verbose
 The local settings use:
 
 - `FUNCTIONS_WORKER_RUNTIME=dotnet-isolated`
+- `ReportStorage__ConnectionString=UseDevelopmentStorage=true` for Blob Storage
+- `ReportStorage__ContainerName=reports` for generated CSV files
 - `AzureWebJobsStorage=UseDevelopmentStorage=true`
 
 ### Queue message contract
 
-Phase 1 sends report jobs to the `report-jobs` Azure Queue Storage queue. The queue client explicitly uses **Base64 message encoding**. The Azure Functions queue configuration in `host.json` also specifies `messageEncoding: "base64"` so the planned Phase 2 Queue Trigger uses the same contract.
+Phase 1 sends report jobs to the `report-jobs` Azure Queue Storage queue. The queue client explicitly uses **Base64 message encoding**. The Azure Functions queue configuration in `host.json` also specifies `messageEncoding: "base64"` so the current Queue Trigger uses the same contract.
 
 The application serializes the job payload as JSON and lets the Azure Storage SDK perform the Base64 encoding. Consumers must not Base64-encode the JSON a second time.
 
@@ -162,7 +164,7 @@ Unit tests do not require Azurite:
 dotnet test .\AzureServerlessReportGenerator.sln --configuration Release --no-restore --filter "Category!=Integration"
 ```
 
-Integration tests require the local Azurite Queue service and the Azure Functions Core Tools v4:
+Integration tests require the local Azurite Blob and Queue services and the Azure Functions Core Tools v4:
 
 ```powershell
 docker compose -f infrastructure/docker-compose.yml up -d
@@ -170,7 +172,7 @@ docker compose -f infrastructure/docker-compose.yml up -d
 dotnet test .\AzureServerlessReportGenerator.sln --configuration Release --no-restore --filter "Category=Integration"
 ```
 
-The integration tests fail fast with a visible skip when Azurite is unavailable. They verify the Phase 1 queue producer and the Phase 2.1 `ProcessReportJob` Queue Trigger through the actual Functions host, including Base64 decoding, successful message removal, retries, and poison-queue routing. The Queue Trigger host test starts a temporary local Functions host and uses a bounded timeout.
+The integration tests fail fast with a visible skip when Azurite is unavailable. They verify Queue Storage Base64 handling, successful queue consumption, retries, poison-queue routing, direct Blob uploads, byte-preserving CSV storage, content type, deterministic Blob naming, overwrite behavior, and the actual Functions Host flow from a valid Sales queue message to a stored Blob. The Queue Trigger host test starts a temporary local Functions host with valid Blob configuration and uses bounded timeouts.
 
 Stop Azurite when finished:
 
@@ -215,8 +217,14 @@ This project currently runs locally only. It has **not** been deployed to Azure.
 
 ## Phase 2.2: CSV generation
 
-The Queue Trigger now generates CSV content for the supported `Sales` report type after deserializing, normalizing, and validating a `ReportJob`. Phase 2.2 uses deterministic in-memory sample data and keeps the generated output in memory as a storage-neutral `GeneratedReport` containing a deterministic file name, `text/csv; charset=utf-8` content type, and UTF-8 bytes.
+The Queue Trigger generates CSV content for the supported `Sales` report type after deserializing, normalizing, and validating a `ReportJob`. The generated output remains a storage-neutral `GeneratedReport` containing a deterministic file name, `text/csv; charset=utf-8` content type, and UTF-8 bytes. Phase 2.3 uploads that content to the configured Blob Storage container.
 
 The sample Sales dataset contains `OrderId`, `OrderDate`, `Customer`, `Product`, `Quantity`, `UnitPrice`, and `Total` columns. CSV output uses CRLF record endings, UTF-8 without a BOM, invariant date and number formatting, empty fields for null values, and RFC-style quoting for commas, quotes, and embedded line breaks.
 
-Unsupported report types fail processing and remain subject to the existing Queue Trigger retry and poison-queue behavior. Blob Storage upload, report status persistence, and download APIs remain deferred to Phase 2.3 or later.
+Blob names use the deterministic form `reports/{ReportJob.Id:N}.csv`. Reprocessing the same job overwrites the same Blob rather than creating a duplicate file, which makes the upload safe under queue retries. Unsupported report types and storage failures remain subject to the existing Queue Trigger retry and poison-queue behavior.
+
+## Phase 2.3: Blob Storage integration
+
+Generated CSV reports are stored in the configured Blob Storage container through `IReportStorage` and `AzureBlobReportStorage`. The Queue Trigger does not depend directly on Azure Blob SDK types. Blob Storage configuration is validated at startup, and connection strings remain in ignored `local.settings.json` files or environment variables rather than tracked source files.
+
+The local Azurite Blob service listens on `127.0.0.1:10000`. Generated files are stored in the configured container, using the deterministic Blob name `reports/{ReportJob.Id:N}.csv`. The current implementation uses in-memory `byte[]` content and explicit overwrite semantics; large-file streaming, report status persistence, and download endpoints are not implemented.

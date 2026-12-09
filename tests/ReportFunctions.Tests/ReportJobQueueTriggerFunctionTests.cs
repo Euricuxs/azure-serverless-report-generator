@@ -26,38 +26,50 @@ public sealed class ReportJobQueueTriggerFunctionTests
     }
 
     [Test]
-    public async Task Run_WithValidSerializedReportJob_GeneratesReport()
+    public async Task Run_WithValidSerializedReportJob_GeneratesAndStoresReport()
     {
         var reportJob = CreateValidJob();
+        var generatedReport = new GeneratedReport("report.csv", ReportCsvGenerator.CsvContentType, [1, 2, 3]);
         var generator = new Mock<IReportCsvGenerator>();
         generator
             .Setup(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new GeneratedReport("report.csv", ReportCsvGenerator.CsvContentType, [1, 2, 3]));
-        var function = CreateFunction(generator.Object);
+            .ReturnsAsync(generatedReport);
+        var storage = new Mock<IReportStorage>();
+        storage
+            .Setup(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ReportStorageReference("reports", "reports/report.csv", new Uri("http://localhost/report.csv"), generatedReport.ContentType, generatedReport.Content.Length));
+        var function = CreateFunction(generator.Object, storage.Object);
 
         await function.Run(ReportJobJsonSerializer.Serialize(reportJob), CancellationToken.None);
 
-        generator.Verify(
-            item => item.GenerateAsync(
-                It.Is<ReportJob>(job => job.Id == reportJob.Id && job.ReportType == "Sales"),
-                It.IsAny<CancellationToken>()),
-            Times.Once);
+        generator.Verify(item => item.GenerateAsync(
+            It.Is<ReportJob>(job => job.Id == reportJob.Id && job.ReportType == "Sales"),
+            It.IsAny<CancellationToken>()), Times.Once);
+        storage.Verify(item => item.StoreAsync(
+            It.Is<ReportJob>(job => job.Id == reportJob.Id && job.ReportType == "Sales"),
+            It.Is<GeneratedReport>(report => report == generatedReport),
+            It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Test]
-    public async Task Run_TrimsReportTypeBeforeGenerating()
+    public async Task Run_TrimsReportTypeBeforeGeneratingAndStoring()
     {
         var generator = new Mock<IReportCsvGenerator>();
         generator
             .Setup(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new GeneratedReport("report.csv", ReportCsvGenerator.CsvContentType, [1]));
-        var function = CreateFunction(generator.Object);
+        var storage = CreateSuccessfulStorage();
+        var function = CreateFunction(generator.Object, storage.Object);
         var job = CreateValidJob("  Sales  ");
 
         await function.Run(ReportJobJsonSerializer.Serialize(job), CancellationToken.None);
 
         generator.Verify(item => item.GenerateAsync(
             It.Is<ReportJob>(candidate => candidate.ReportType == "Sales"),
+            It.IsAny<CancellationToken>()), Times.Once);
+        storage.Verify(item => item.StoreAsync(
+            It.Is<ReportJob>(candidate => candidate.ReportType == "Sales"),
+            It.IsAny<GeneratedReport>(),
             It.IsAny<CancellationToken>()), Times.Once);
     }
 
@@ -69,15 +81,14 @@ public sealed class ReportJobQueueTriggerFunctionTests
         generator
             .Setup(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(expectedException);
-        var function = CreateFunction(generator.Object);
+        var storage = new Mock<IReportStorage>();
+        var function = CreateFunction(generator.Object, storage.Object);
 
         var actualException = Assert.ThrowsAsync<UnsupportedReportTypeException>(() =>
             function.Run(ReportJobJsonSerializer.Serialize(CreateValidJob()), CancellationToken.None));
 
         Assert.That(actualException, Is.SameAs(expectedException));
-        generator.Verify(
-            item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()),
-            Times.Once);
+        storage.Verify(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Test]
@@ -94,8 +105,13 @@ public sealed class ReportJobQueueTriggerFunctionTests
                 generatorInvoked = true;
                 Assert.That(token, Is.EqualTo(suppliedToken));
             })
+            .ReturnsAsync(new GeneratedReport("report.csv", ReportCsvGenerator.CsvContentType, [1]));
+        var storage = new Mock<IReportStorage>();
+        storage
+            .Setup(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()))
+            .Callback<ReportJob, GeneratedReport, CancellationToken>((_, _, token) => Assert.That(token, Is.EqualTo(suppliedToken)))
             .ThrowsAsync(new OperationCanceledException(suppliedToken));
-        var function = CreateFunction(generator.Object);
+        var function = CreateFunction(generator.Object, storage.Object);
 
         var exception = Assert.ThrowsAsync<OperationCanceledException>(() =>
             function.Run(ReportJobJsonSerializer.Serialize(CreateValidJob()), suppliedToken));
@@ -105,59 +121,65 @@ public sealed class ReportJobQueueTriggerFunctionTests
             Assert.That(generatorInvoked, Is.True);
             Assert.That(exception!.CancellationToken, Is.EqualTo(suppliedToken));
         });
-        generator.Verify(
-            item => item.GenerateAsync(It.IsAny<ReportJob>(), suppliedToken),
-            Times.Once);
     }
+
     [Test]
-    public void Run_PropagatesGeneratorFailure()
+    public void Run_PropagatesGeneratorFailureAndDoesNotStore()
     {
         var generator = new Mock<IReportCsvGenerator>();
         generator
             .Setup(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("generation failed"));
-        var function = CreateFunction(generator.Object);
+        var storage = new Mock<IReportStorage>();
+        var function = CreateFunction(generator.Object, storage.Object);
 
         var exception = Assert.ThrowsAsync<InvalidOperationException>(() =>
             function.Run(ReportJobJsonSerializer.Serialize(CreateValidJob()), CancellationToken.None));
 
         Assert.That(exception!.Message, Is.EqualTo("generation failed"));
+        storage.Verify(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Test]
-    public void Run_PropagatesCancellationToken()
+    public void Run_PropagatesStorageFailure()
     {
-        using var cancellationSource = new CancellationTokenSource();
         var generator = new Mock<IReportCsvGenerator>();
         generator
-            .Setup(item => item.GenerateAsync(It.IsAny<ReportJob>(), cancellationSource.Token))
+            .Setup(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new GeneratedReport("report.csv", ReportCsvGenerator.CsvContentType, [1]));
-        var function = CreateFunction(generator.Object);
+        var expectedException = new InvalidOperationException("storage failed");
+        var storage = new Mock<IReportStorage>();
+        storage
+            .Setup(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(expectedException);
+        var function = CreateFunction(generator.Object, storage.Object);
 
-        Assert.DoesNotThrowAsync(() =>
-            function.Run(ReportJobJsonSerializer.Serialize(CreateValidJob()), cancellationSource.Token));
-        generator.Verify(item => item.GenerateAsync(It.IsAny<ReportJob>(), cancellationSource.Token), Times.Once);
+        var exception = Assert.ThrowsAsync<InvalidOperationException>(() =>
+            function.Run(ReportJobJsonSerializer.Serialize(CreateValidJob()), CancellationToken.None));
+
+        Assert.That(exception, Is.SameAs(expectedException));
     }
 
     [Test]
-    public void Run_WithInvalidJson_ThrowsInvalidDataExceptionAndDoesNotGenerate()
+    public void Run_WithInvalidJson_ThrowsInvalidDataExceptionAndDoesNotGenerateOrStore()
     {
         var generator = new Mock<IReportCsvGenerator>();
-        var function = CreateFunction(generator.Object);
+        var storage = new Mock<IReportStorage>();
+        var function = CreateFunction(generator.Object, storage.Object);
 
         var exception = Assert.ThrowsAsync<InvalidDataException>(() => function.Run("not-json", CancellationToken.None));
 
         Assert.That(exception!.InnerException, Is.TypeOf<System.Text.Json.JsonException>());
-        generator.Verify(
-            item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()),
-            Times.Never);
+        generator.Verify(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()), Times.Never);
+        storage.Verify(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Test]
-    public void Run_WithInvalidReportJob_ThrowsInvalidDataExceptionAndDoesNotGenerate()
+    public void Run_WithInvalidReportJob_ThrowsInvalidDataExceptionAndDoesNotGenerateOrStore()
     {
         var generator = new Mock<IReportCsvGenerator>();
-        var function = CreateFunction(generator.Object);
+        var storage = new Mock<IReportStorage>();
+        var function = CreateFunction(generator.Object, storage.Object);
         var invalidJob = new ReportJob
         {
             Id = Guid.Empty,
@@ -171,9 +193,8 @@ public sealed class ReportJobQueueTriggerFunctionTests
             function.Run(ReportJobJsonSerializer.Serialize(invalidJob), CancellationToken.None));
 
         Assert.That(exception!.Message, Does.Contain("Id is required."));
-        generator.Verify(
-            item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()),
-            Times.Never);
+        generator.Verify(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()), Times.Never);
+        storage.Verify(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Test]
@@ -181,14 +202,28 @@ public sealed class ReportJobQueueTriggerFunctionTests
     {
         using var cancellationSource = new CancellationTokenSource();
         cancellationSource.Cancel();
-        var function = CreateFunction(Mock.Of<IReportCsvGenerator>());
+        var function = CreateFunction(Mock.Of<IReportCsvGenerator>(), Mock.Of<IReportStorage>());
 
         Assert.ThrowsAsync<OperationCanceledException>(() =>
             function.Run(ReportJobJsonSerializer.Serialize(CreateValidJob()), cancellationSource.Token));
     }
 
-    private static ReportJobQueueTriggerFunction CreateFunction(IReportCsvGenerator generator) =>
-        new(generator, NullLogger<ReportJobQueueTriggerFunction>.Instance);
+    private static ReportJobQueueTriggerFunction CreateFunction(IReportCsvGenerator generator, IReportStorage storage) =>
+        new(generator, storage, NullLogger<ReportJobQueueTriggerFunction>.Instance);
+
+    private static Mock<IReportStorage> CreateSuccessfulStorage()
+    {
+        var storage = new Mock<IReportStorage>();
+        storage
+            .Setup(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ReportStorageReference(
+                "reports",
+                "reports/report.csv",
+                new Uri("http://localhost/report.csv"),
+                ReportCsvGenerator.CsvContentType,
+                1));
+        return storage;
+    }
 
     private static ReportJob CreateValidJob(string reportType = "Sales") => new()
     {

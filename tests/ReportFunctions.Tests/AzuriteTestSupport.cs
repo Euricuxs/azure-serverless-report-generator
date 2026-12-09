@@ -1,37 +1,48 @@
 using System.Diagnostics;
-using System.Linq;
 using System.Globalization;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
+using Azure.Storage.Blobs;
 using Azure.Storage.Queues;
-using Azure.Core;
 
 namespace ReportFunctions.Tests;
 
 internal static class AzuriteTestSupport
 {
     public const string ConnectionString = "UseDevelopmentStorage=true";
+    public const string DefaultContainerName = "reports";
+    private const int BlobServicePort = 10000;
     private const int QueueServicePort = 10001;
 
-    public static async Task<bool> IsQueueServiceAvailableAsync()
-    {
-        using var client = new TcpClient();
-        using var cancellationSource = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+    public static Task<bool> IsBlobServiceAvailableAsync() => IsPortAvailableAsync(BlobServicePort);
 
+    public static Task<bool> IsQueueServiceAvailableAsync() => IsPortAvailableAsync(QueueServicePort);
+
+    public static BlobServiceClient CreateBlobServiceClient()
+    {
+        var options = new BlobClientOptions();
+        options.Retry.MaxRetries = 0;
+        options.Retry.Delay = TimeSpan.Zero;
+        options.Retry.MaxDelay = TimeSpan.Zero;
+        return new BlobServiceClient(ConnectionString, options);
+    }
+
+    public static BlobContainerClient CreateBlobContainerClient(string containerName) =>
+        CreateBlobServiceClient().GetBlobContainerClient(containerName);
+
+    public static async Task<Exception?> TryDeleteBlobContainerAsync(string containerName)
+    {
         try
         {
-            await client.ConnectAsync(IPAddress.Loopback, QueueServicePort, cancellationSource.Token);
-            return true;
+            await CreateBlobContainerClient(containerName).DeleteIfExistsAsync();
+            return null;
         }
-        catch (OperationCanceledException)
+        catch (Exception exception)
         {
-            return false;
-        }
-        catch (SocketException)
-        {
-            return false;
+            return exception;
         }
     }
 
@@ -134,6 +145,26 @@ internal static class AzuriteTestSupport
             }
         }
     }
+
+    private static async Task<bool> IsPortAvailableAsync(int port)
+    {
+        using var client = new TcpClient();
+        using var cancellationSource = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+
+        try
+        {
+            await client.ConnectAsync(IPAddress.Loopback, port, cancellationSource.Token);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
+    }
 }
 
 internal sealed class FunctionsHostProcess : IAsyncDisposable
@@ -162,7 +193,9 @@ internal sealed class FunctionsHostProcess : IAsyncDisposable
         }
     }
 
-    public static async Task<FunctionsHostProcess> StartAsync(int port)
+    public static async Task<FunctionsHostProcess> StartAsync(
+        int port,
+        string containerName = AzuriteTestSupport.DefaultContainerName)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -180,6 +213,8 @@ internal sealed class FunctionsHostProcess : IAsyncDisposable
         startInfo.ArgumentList.Add(port.ToString(CultureInfo.InvariantCulture));
         startInfo.Environment["AzureWebJobsStorage"] = AzuriteTestSupport.ConnectionString;
         startInfo.Environment["FUNCTIONS_WORKER_RUNTIME"] = "dotnet-isolated";
+        startInfo.Environment["ReportStorage__ConnectionString"] = AzuriteTestSupport.ConnectionString;
+        startInfo.Environment["ReportStorage__ContainerName"] = containerName;
 
         Process process;
 
@@ -271,6 +306,4 @@ internal sealed class FunctionsHostProcess : IAsyncDisposable
         }
     }
 }
-
-
 

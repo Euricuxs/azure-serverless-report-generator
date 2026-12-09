@@ -8,16 +8,20 @@ namespace ReportFunctions.Functions;
 public sealed class ReportJobQueueTriggerFunction
 {
     private readonly IReportCsvGenerator reportCsvGenerator;
+    private readonly IReportStorage reportStorage;
     private readonly ILogger<ReportJobQueueTriggerFunction> logger;
 
     public ReportJobQueueTriggerFunction(
         IReportCsvGenerator reportCsvGenerator,
+        IReportStorage reportStorage,
         ILogger<ReportJobQueueTriggerFunction> logger)
     {
         ArgumentNullException.ThrowIfNull(reportCsvGenerator);
+        ArgumentNullException.ThrowIfNull(reportStorage);
         ArgumentNullException.ThrowIfNull(logger);
 
         this.reportCsvGenerator = reportCsvGenerator;
+        this.reportStorage = reportStorage;
         this.logger = logger;
     }
 
@@ -62,6 +66,18 @@ public sealed class ReportJobQueueTriggerFunction
             generatedReport.FileName,
             generatedReport.ContentType,
             generatedReport.Content.Length);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var storageReference = await reportStorage.StoreAsync(reportJob, generatedReport, cancellationToken);
+
+        logger.LogInformation(
+            "Stored report {ReportJobId} for report type {ReportType}: container {ContainerName}, blob {BlobName}, content type {ContentType}, content length {ContentLength} bytes.",
+            reportJob.Id,
+            reportJob.ReportType,
+            storageReference.ContainerName,
+            storageReference.BlobName,
+            storageReference.ContentType,
+            storageReference.ContentLength);
 
         cancellationToken.ThrowIfCancellationRequested();
     }
