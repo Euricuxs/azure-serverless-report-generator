@@ -4,6 +4,7 @@ using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Logging;
 using ReportFunctions.Models;
 using ReportFunctions.Services;
+using ReportFunctions.Security;
 
 namespace ReportFunctions.Functions;
 
@@ -25,9 +26,15 @@ public sealed class ReportStatusFunction
     [Function("GetReportStatus")]
     public async Task<IActionResult> Run(
         [HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "reports/{id}")] HttpRequest request,
+        FunctionContext functionContext,
         string id,
         CancellationToken cancellationToken)
     {
+        if (!AuthenticatedIdentityAccessor.TryGet(functionContext, out var identity))
+        {
+            return AuthenticationRequired();
+        }
+
         if (!Guid.TryParse(id, out var reportId) || reportId == Guid.Empty)
         {
             return new BadRequestObjectResult(new { error = "Report ID must be a valid identifier." });
@@ -36,7 +43,7 @@ public sealed class ReportStatusFunction
         ReportStatusRecord? record;
         try
         {
-            record = await reportStatusRepository.GetAsync(reportId, cancellationToken);
+            record = await reportStatusRepository.GetOwnedAsync(reportId, identity!.Subject, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -55,6 +62,8 @@ public sealed class ReportStatusFunction
             ? new NotFoundObjectResult(new { error = "Report was not found." })
             : new OkObjectResult(ToResponse(record));
     }
+
+    private static UnauthorizedObjectResult AuthenticationRequired() => new(new { error = "Authentication is required." });
 
     private static ReportStatusResponse ToResponse(ReportStatusRecord record) => new()
     {

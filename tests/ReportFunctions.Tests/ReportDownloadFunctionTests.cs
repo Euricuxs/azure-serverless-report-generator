@@ -24,23 +24,36 @@ public sealed class ReportDownloadFunctionTests
         var storage = new Mock<IReportStorage>();
         var function = CreateFunction(repository, storage);
 
-        var result = await function.Run(CreateRequest(), id, CancellationToken.None);
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), id, CancellationToken.None);
 
         Assert.That(result, Is.TypeOf<BadRequestObjectResult>());
-        repository.Verify(item => item.GetAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+        repository.Verify(item => item.GetOwnedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         storage.Verify(item => item.DownloadAsync(It.IsAny<ReportStorageLocation>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Test]
+    public async Task Run_WhenOwnerDoesNotMatch_ReturnsNotFoundWithoutAccessingBlob()
+    {
+        var repository = new Mock<IReportStatusRepository>();
+        repository.Setup(item => item.GetOwnedAsync(It.IsAny<Guid>(), "user-a", It.IsAny<CancellationToken>())).ReturnsAsync((ReportStatusRecord?)null);
+        var storage = new Mock<IReportStorage>();
+        var function = CreateFunction(repository, storage);
+
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), Guid.NewGuid().ToString(), CancellationToken.None);
+
+        Assert.That(result, Is.TypeOf<NotFoundObjectResult>());
+        storage.Verify(item => item.DownloadAsync(It.IsAny<ReportStorageLocation>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     public async Task Run_WhenReportDoesNotExist_ReturnsNotFound()
     {
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+        repository.Setup(item => item.GetOwnedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((ReportStatusRecord?)null);
         var storage = new Mock<IReportStorage>();
         var function = CreateFunction(repository, storage);
 
-        var result = await function.Run(CreateRequest(), Guid.NewGuid().ToString(), CancellationToken.None);
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), Guid.NewGuid().ToString(), CancellationToken.None);
 
         Assert.That(result, Is.TypeOf<NotFoundObjectResult>());
         storage.Verify(item => item.DownloadAsync(It.IsAny<ReportStorageLocation>(), It.IsAny<CancellationToken>()), Times.Never);
@@ -56,12 +69,12 @@ public sealed class ReportDownloadFunctionTests
     {
         var id = Guid.NewGuid();
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(id, It.IsAny<CancellationToken>()))
+        repository.Setup(item => item.GetOwnedAsync(id, It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(CreateRecord(id, status));
         var storage = new Mock<IReportStorage>();
         var function = CreateFunction(repository, storage);
 
-        var result = await function.Run(CreateRequest(), id.ToString(), CancellationToken.None);
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), id.ToString(), CancellationToken.None);
 
         var conflict = result as ConflictObjectResult;
         Assert.That(conflict, Is.Not.Null);
@@ -76,7 +89,7 @@ public sealed class ReportDownloadFunctionTests
         var id = Guid.NewGuid();
         var stream = new MemoryStream(Encoding.UTF8.GetBytes("a,b\r\n1,2\r\n"));
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(id, It.IsAny<CancellationToken>()))
+        repository.Setup(item => item.GetOwnedAsync(id, It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(CreateRecord(id, ReportStatus.Completed));
         var storage = new Mock<IReportStorage>();
         storage.Setup(item => item.DownloadAsync(
@@ -88,7 +101,7 @@ public sealed class ReportDownloadFunctionTests
         var request = CreateRequest();
         var function = CreateFunction(repository, storage);
 
-        var result = await function.Run(request, id.ToString(), CancellationToken.None);
+        var result = await function.Run(request, AuthenticationTestSupport.Authenticated("user-a"), id.ToString(), CancellationToken.None);
 
         var file = result as FileStreamResult;
         Assert.That(file, Is.Not.Null);
@@ -101,7 +114,7 @@ public sealed class ReportDownloadFunctionTests
             Assert.That(request.HttpContext.Response.ContentLength, Is.EqualTo(stream.Length));
             Assert.That(stream.CanRead, Is.True);
         });
-        repository.Verify(item => item.GetAsync(id, It.IsAny<CancellationToken>()), Times.Once);
+        repository.Verify(item => item.GetOwnedAsync(id, It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
         storage.Verify(item => item.DownloadAsync(It.IsAny<ReportStorageLocation>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
@@ -111,7 +124,7 @@ public sealed class ReportDownloadFunctionTests
         var id = Guid.NewGuid();
         var stream = new MemoryStream();
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(id, It.IsAny<CancellationToken>()))
+        repository.Setup(item => item.GetOwnedAsync(id, It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(CreateRecord(id, ReportStatus.Completed));
         var storage = new Mock<IReportStorage>();
         storage.Setup(item => item.DownloadAsync(It.IsAny<ReportStorageLocation>(), It.IsAny<CancellationToken>()))
@@ -119,7 +132,7 @@ public sealed class ReportDownloadFunctionTests
         var request = CreateRequest();
         var function = CreateFunction(repository, storage);
 
-        var result = await function.Run(request, id.ToString(), CancellationToken.None);
+        var result = await function.Run(request, AuthenticationTestSupport.Authenticated("user-a"), id.ToString(), CancellationToken.None);
 
         Assert.That(result, Is.TypeOf<FileStreamResult>());
         Assert.That(request.HttpContext.Response.ContentLength, Is.EqualTo(0));
@@ -130,14 +143,14 @@ public sealed class ReportDownloadFunctionTests
     {
         var id = Guid.NewGuid();
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(id, It.IsAny<CancellationToken>()))
+        repository.Setup(item => item.GetOwnedAsync(id, It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(CreateRecord(id, ReportStatus.Completed));
         var storage = new Mock<IReportStorage>();
         storage.Setup(item => item.DownloadAsync(It.IsAny<ReportStorageLocation>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new ReportBlobNotFoundException());
         var function = CreateFunction(repository, storage);
 
-        var result = await function.Run(CreateRequest(), id.ToString(), CancellationToken.None);
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), id.ToString(), CancellationToken.None);
 
         var notFound = result as NotFoundObjectResult;
         Assert.That(notFound, Is.Not.Null);
@@ -154,14 +167,14 @@ public sealed class ReportDownloadFunctionTests
     {
         var id = Guid.NewGuid();
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(id, It.IsAny<CancellationToken>()))
+        repository.Setup(item => item.GetOwnedAsync(id, It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(CreateRecord(id, ReportStatus.Completed));
         var storage = new Mock<IReportStorage>();
         storage.Setup(item => item.DownloadAsync(It.IsAny<ReportStorageLocation>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("connection string secret"));
         var function = CreateFunction(repository, storage);
 
-        var result = await function.Run(CreateRequest(), id.ToString(), CancellationToken.None);
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), id.ToString(), CancellationToken.None);
 
         var error = result as ObjectResult;
         Assert.That(error!.StatusCode, Is.EqualTo(StatusCodes.Status503ServiceUnavailable));
@@ -172,12 +185,12 @@ public sealed class ReportDownloadFunctionTests
     public async Task Run_WhenStatusStorageFails_ReturnsServiceUnavailableWithoutAccessingBlob()
     {
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+        repository.Setup(item => item.GetOwnedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("table secret"));
         var storage = new Mock<IReportStorage>();
         var function = CreateFunction(repository, storage);
 
-        var result = await function.Run(CreateRequest(), Guid.NewGuid().ToString(), CancellationToken.None);
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), Guid.NewGuid().ToString(), CancellationToken.None);
 
         var error = result as ObjectResult;
         Assert.That(error!.StatusCode, Is.EqualTo(StatusCodes.Status503ServiceUnavailable));
@@ -192,7 +205,7 @@ public sealed class ReportDownloadFunctionTests
     {
         var id = Guid.NewGuid();
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(id, It.IsAny<CancellationToken>()))
+        repository.Setup(item => item.GetOwnedAsync(id, It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new ReportStatusRecord
             {
                 Id = id,
@@ -206,7 +219,7 @@ public sealed class ReportDownloadFunctionTests
         var storage = new Mock<IReportStorage>();
         var function = CreateFunction(repository, storage);
 
-        var result = await function.Run(CreateRequest(), id.ToString(), CancellationToken.None);
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), id.ToString(), CancellationToken.None);
 
         Assert.That(((ObjectResult)result).StatusCode, Is.EqualTo(StatusCodes.Status503ServiceUnavailable));
         storage.Verify(item => item.DownloadAsync(It.IsAny<ReportStorageLocation>(), It.IsAny<CancellationToken>()), Times.Never);
@@ -218,12 +231,12 @@ public sealed class ReportDownloadFunctionTests
         using var source = new CancellationTokenSource();
         source.Cancel();
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(It.IsAny<Guid>(), source.Token))
+        repository.Setup(item => item.GetOwnedAsync(It.IsAny<Guid>(), It.IsAny<string>(), source.Token))
             .ThrowsAsync(new OperationCanceledException(source.Token));
         var function = CreateFunction(repository, new Mock<IReportStorage>());
 
         Assert.ThrowsAsync<OperationCanceledException>(() =>
-            function.Run(CreateRequest(), Guid.NewGuid().ToString(), source.Token));
+            function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), Guid.NewGuid().ToString(), source.Token));
     }
 
     [Test]
@@ -232,7 +245,7 @@ public sealed class ReportDownloadFunctionTests
         using var source = new CancellationTokenSource();
         var id = Guid.NewGuid();
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(id, source.Token))
+        repository.Setup(item => item.GetOwnedAsync(id, It.IsAny<string>(), source.Token))
             .ReturnsAsync(CreateRecord(id, ReportStatus.Completed));
         var storage = new Mock<IReportStorage>();
         storage.Setup(item => item.DownloadAsync(It.IsAny<ReportStorageLocation>(), source.Token))
@@ -241,7 +254,7 @@ public sealed class ReportDownloadFunctionTests
 
         source.Cancel();
         Assert.ThrowsAsync<OperationCanceledException>(() =>
-            function.Run(CreateRequest(), id.ToString(), source.Token));
+            function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), id.ToString(), source.Token));
     }
 
     [Test]
@@ -255,14 +268,14 @@ public sealed class ReportDownloadFunctionTests
         var originalCompletedAt = record.CompletedAt;
         var originalAttemptCount = record.AttemptCount;
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(id, It.IsAny<CancellationToken>())).ReturnsAsync(record);
+        repository.Setup(item => item.GetOwnedAsync(id, It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(record);
         var stream = new MemoryStream([1, 2, 3]);
         var storage = new Mock<IReportStorage>();
         storage.Setup(item => item.DownloadAsync(It.IsAny<ReportStorageLocation>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new ReportStorageDownload(stream, null, stream.Length));
         var function = CreateFunction(repository, storage);
 
-        _ = await function.Run(CreateRequest(), id.ToString(), CancellationToken.None);
+        _ = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), id.ToString(), CancellationToken.None);
 
         Assert.Multiple(() =>
         {
@@ -281,7 +294,7 @@ public sealed class ReportDownloadFunctionTests
         var id = Guid.NewGuid();
         var stream = new TrackingStream(Encoding.UTF8.GetBytes("a,b\r\n"));
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(id, It.IsAny<CancellationToken>()))
+        repository.Setup(item => item.GetOwnedAsync(id, It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(CreateRecord(id, ReportStatus.Completed));
         var storage = new Mock<IReportStorage>();
         storage.Setup(item => item.DownloadAsync(It.IsAny<ReportStorageLocation>(), It.IsAny<CancellationToken>()))
@@ -290,7 +303,7 @@ public sealed class ReportDownloadFunctionTests
         request.Body = new MemoryStream();
         var function = CreateFunction(repository, storage);
 
-        var result = (FileStreamResult)await function.Run(request, id.ToString(), CancellationToken.None);
+        var result = (FileStreamResult)await function.Run(request, AuthenticationTestSupport.Authenticated("user-a"), id.ToString(), CancellationToken.None);
         var actionContext = new ActionContext(request.HttpContext, new RouteData(), new ActionDescriptor());
 
         await result.ExecuteResultAsync(actionContext);
@@ -315,6 +328,7 @@ public sealed class ReportDownloadFunctionTests
         CompletedAt = status == ReportStatus.Completed ? DateTimeOffset.UtcNow : null,
         ContainerName = status == ReportStatus.Completed ? "reports" : null,
         BlobName = status == ReportStatus.Completed ? $"reports/{id:N}.csv" : null,
+        OwnerId = "user-a",
         FileName = status == ReportStatus.Completed ? $"report-{id:N}.csv" : null
     };
 

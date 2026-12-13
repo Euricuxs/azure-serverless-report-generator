@@ -8,6 +8,11 @@ public interface IReportStatusRepository
 
     Task<ReportStatusRecord?> GetAsync(Guid reportId, CancellationToken cancellationToken = default);
 
+    Task<ReportStatusRecord?> GetOwnedAsync(
+        Guid reportId,
+        string ownerId,
+        CancellationToken cancellationToken = default);
+
     Task<ReportStatusClaimResult> TryClaimProcessingAsync(
         Guid reportId,
         string leaseId,

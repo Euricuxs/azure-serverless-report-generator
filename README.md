@@ -261,4 +261,35 @@ Example request:
 Invoke-WebRequest -Method Get -Uri "http://localhost:7071/api/reports/{id}/download" -OutFile .\report.csv
 ```
 
-The endpoint remains anonymous. Anyone who obtains a valid report ID can retrieve that report after it reaches `Completed`. A report ID is not authentication or authorization; authentication, authorization, and report ownership checks are deferred to a future phase. The endpoint does not generate SAS URLs or expose Blob URIs.
+Before Phase 2.6 this endpoint was anonymous. Phase 2.6 now requires a valid JWT and verifies report ownership before any Blob access. The endpoint does not generate SAS URLs or expose Blob URIs.
+## Phase 2.6: Authentication and report ownership
+
+Protected report endpoints use local JWT Bearer authentication with HS256. The Functions worker validates the token in custom isolated-worker middleware, stores the validated identity in the invocation `FunctionContext.Items`, and requires the exact `sub` claim as the report owner.
+
+Required local settings are:
+
+```text
+Authentication__Issuer=AzureServerlessReportGenerator.Local
+Authentication__Audience=AzureServerlessReportGenerator.Api
+Authentication__SigningKey=<local-key-with-at-least-32-bytes>
+```
+
+Do not put a real signing key in source control or in `local.settings.json.example`. Generate a development-only key locally, for example:
+
+```powershell
+[Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+```
+
+The following endpoints require a valid JWT:
+
+```text
+POST /api/reports
+GET  /api/reports/{id}
+GET  /api/reports/{id}/download
+```
+
+`GET /api/health` remains anonymous and is the only HTTP Function excluded from authentication. Queue and poison-queue triggers are internal worker invocations and do not require JWT authentication.
+
+Every new report stores the exact validated JWT `sub` claim as `OwnerId` in Table Storage. Status and download requests return `404` when the report is missing, owned by another user, or is a legacy record without `OwnerId`. Ownership is checked before Blob Storage access. Existing legacy records are not automatically migrated or assigned to a user.
+
+The local HS256 configuration is intentionally limited to this local project scope. It is not a complete production identity-provider or key-rotation design.

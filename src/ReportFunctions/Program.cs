@@ -6,12 +6,19 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using ReportFunctions.Configuration;
+using ReportFunctions.Security;
 using ReportFunctions.Services;
 
 var builder = FunctionsApplication.CreateBuilder(args);
 
 builder.ConfigureFunctionsWebApplication();
+builder.UseWhen<JwtAuthenticationMiddleware>(JwtAuthenticationMiddleware.ShouldAuthenticate);
 
+builder.Services.AddSingleton<IValidateOptions<AuthenticationOptions>, AuthenticationOptionsValidator>();
+builder.Services
+    .AddOptions<AuthenticationOptions>()
+    .Bind(builder.Configuration.GetSection(AuthenticationOptions.SectionName))
+    .ValidateOnStart();
 builder.Services.AddSingleton<IReportJobQueue>(serviceProvider =>
 {
     var configuration = serviceProvider.GetRequiredService<IConfiguration>();

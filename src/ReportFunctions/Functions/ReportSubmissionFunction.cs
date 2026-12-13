@@ -5,6 +5,7 @@ using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Logging;
 using ReportFunctions.Models;
 using ReportFunctions.Services;
+using ReportFunctions.Security;
 
 namespace ReportFunctions.Functions;
 
@@ -30,8 +31,14 @@ public sealed class ReportSubmissionFunction
     [Function("SubmitReport")]
     public async Task<IActionResult> Run(
         [HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "reports")] HttpRequest request,
+        FunctionContext functionContext,
         CancellationToken cancellationToken)
     {
+        if (!AuthenticatedIdentityAccessor.TryGet(functionContext, out var identity))
+        {
+            return AuthenticationRequired();
+        }
+
         ReportSubmissionRequest? submission;
 
         try
@@ -65,6 +72,7 @@ public sealed class ReportSubmissionFunction
         {
             Id = reportJob.Id,
             ReportType = reportJob.ReportType,
+            OwnerId = identity!.Subject,
             Status = ReportStatus.Pending,
             CreatedAt = reportJob.CreatedAt,
             LastUpdatedAt = reportJob.CreatedAt
@@ -133,4 +141,6 @@ public sealed class ReportSubmissionFunction
             StatusCode = StatusCodes.Status202Accepted
         };
     }
+
+    private static UnauthorizedObjectResult AuthenticationRequired() => new(new { error = "Authentication is required." });
 }

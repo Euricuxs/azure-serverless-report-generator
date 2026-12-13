@@ -70,12 +70,15 @@ public sealed class ReportDownloadIntegrationTests
                 BlobName = blobName,
                 FileName = $"report-{reportId:N}.csv",
                 ContentType = ReportCsvGenerator.CsvContentType,
-                ContentLength = csv.LongLength
+                ContentLength = csv.LongLength,
+                OwnerId = "user-a"
             });
 
             using var client = new HttpClient();
-            using var response = await client.GetAsync(
+            using var request = new HttpRequestMessage(HttpMethod.Get,
                 $"http://127.0.0.1:{port}/api/reports/{reportId:N}/download");
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", AuthenticationTestSupport.CreateToken("user-a"));
+            using var response = await client.SendAsync(request);
             var responseBytes = await response.Content.ReadAsByteArrayAsync();
             var finalStatus = await repository.GetAsync(reportId);
 
@@ -125,6 +128,7 @@ public sealed class ReportDownloadIntegrationTests
                 ReportType = "Sales",
                 Status = ReportStatus.Pending,
                 CreatedAt = now,
+                OwnerId = "user-a",
                 LastUpdatedAt = now
             });
             await repository.CreatePendingAsync(new ReportStatusRecord
@@ -134,7 +138,8 @@ public sealed class ReportDownloadIntegrationTests
                 Status = ReportStatus.Failed,
                 CreatedAt = now,
                 LastUpdatedAt = now,
-                FailureCode = "ProcessingFailed"
+                FailureCode = "ProcessingFailed",
+                OwnerId = "user-a"
             });
             await repository.CreatePendingAsync(new ReportStatusRecord
             {
@@ -145,10 +150,12 @@ public sealed class ReportDownloadIntegrationTests
                 LastUpdatedAt = now,
                 CompletedAt = now,
                 ContainerName = containerName,
-                BlobName = $"reports/{missingBlobId:N}.csv"
+                BlobName = $"reports/{missingBlobId:N}.csv",
+                OwnerId = "user-a"
             });
 
             using var client = new HttpClient();
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", AuthenticationTestSupport.CreateToken("user-a"));
             using var unknown = await client.GetAsync($"http://127.0.0.1:{port}/api/reports/{Guid.NewGuid():N}/download");
             using var pending = await client.GetAsync($"http://127.0.0.1:{port}/api/reports/{pendingId:N}/download");
             using var failed = await client.GetAsync($"http://127.0.0.1:{port}/api/reports/{failedId:N}/download");

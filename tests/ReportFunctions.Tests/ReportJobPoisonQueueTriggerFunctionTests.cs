@@ -188,7 +188,10 @@ public sealed class ReportJobPoisonQueueTriggerFunctionTests
         public Task CreatePendingAsync(ReportStatusRecord record, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
-        public Task<ReportStatusRecord?> GetAsync(Guid id, CancellationToken cancellationToken = default) =>
+        public Task<ReportStatusRecord?> GetOwnedAsync(Guid id, string ownerId, CancellationToken cancellationToken = default) =>
+        Task.FromResult<ReportStatusRecord?>(null);
+
+    public Task<ReportStatusRecord?> GetAsync(Guid id, CancellationToken cancellationToken = default) =>
             Task.FromResult<ReportStatusRecord?>(new ReportStatusRecord { Id = reportId, Status = status });
 
         public Task<ReportStatusClaimResult> TryClaimProcessingAsync(Guid id, string leaseId, DateTimeOffset now, TimeSpan leaseDuration, CancellationToken cancellationToken = default) =>

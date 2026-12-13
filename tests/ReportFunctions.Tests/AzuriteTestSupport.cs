@@ -231,6 +231,9 @@ internal sealed class FunctionsHostProcess : IAsyncDisposable
         startInfo.Environment["ReportStatusStorage__ConnectionString"] = AzuriteTestSupport.ConnectionString;
         statusTableName ??= $"reportstatuses{Guid.NewGuid():N}";
         startInfo.Environment["ReportStatusStorage__TableName"] = statusTableName;
+        startInfo.Environment["Authentication__Issuer"] = AuthenticationTestSupport.Issuer;
+        startInfo.Environment["Authentication__Audience"] = AuthenticationTestSupport.Audience;
+        startInfo.Environment["Authentication__SigningKey"] = AuthenticationTestSupport.SigningKey;
 
         Process process;
 
@@ -322,4 +325,3 @@ internal sealed class FunctionsHostProcess : IAsyncDisposable
         }
     }
 }
-

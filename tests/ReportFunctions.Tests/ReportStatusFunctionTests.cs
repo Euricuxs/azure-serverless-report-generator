@@ -19,31 +19,42 @@ public sealed class ReportStatusFunctionTests
         var repository = new Mock<IReportStatusRepository>();
         var function = new ReportStatusFunction(repository.Object, NullLogger<ReportStatusFunction>.Instance);
 
-        var result = await function.Run(CreateRequest(), "not-a-guid", CancellationToken.None);
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), "not-a-guid", CancellationToken.None);
 
         Assert.That(result, Is.TypeOf<BadRequestObjectResult>());
-        repository.Verify(item => item.GetAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+        repository.Verify(item => item.GetOwnedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Test]
     public async Task Run_WithMissingRecord_ReturnsNotFound()
     {
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>())).ReturnsAsync((ReportStatusRecord?)null);
+        repository.Setup(item => item.GetOwnedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((ReportStatusRecord?)null);
         var function = new ReportStatusFunction(repository.Object, NullLogger<ReportStatusFunction>.Instance);
         var id = Guid.NewGuid();
 
-        var result = await function.Run(CreateRequest(), id.ToString(), CancellationToken.None);
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), id.ToString(), CancellationToken.None);
 
         Assert.That(result, Is.TypeOf<NotFoundObjectResult>());
     }
 
     [Test]
+    public async Task Run_WithDifferentOwner_ReturnsNotFound()
+    {
+        var repository = new Mock<IReportStatusRepository>();
+        repository.Setup(item => item.GetOwnedAsync(It.IsAny<Guid>(), "user-a", It.IsAny<CancellationToken>())).ReturnsAsync((ReportStatusRecord?)null);
+        var function = new ReportStatusFunction(repository.Object, NullLogger<ReportStatusFunction>.Instance);
+
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), Guid.NewGuid().ToString(), CancellationToken.None);
+
+        Assert.That(result, Is.TypeOf<NotFoundObjectResult>());
+    }
+
     public async Task Run_WithCompletedRecord_ReturnsPublicMetadataWithoutLeaseOrUri()
     {
         var id = Guid.NewGuid();
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(id, It.IsAny<CancellationToken>())).ReturnsAsync(new ReportStatusRecord
+        repository.Setup(item => item.GetOwnedAsync(id, It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(new ReportStatusRecord
         {
             Id = id,
             ReportType = "Sales",
@@ -60,7 +71,7 @@ public sealed class ReportStatusFunctionTests
         });
         var function = new ReportStatusFunction(repository.Object, NullLogger<ReportStatusFunction>.Instance);
 
-        var result = await function.Run(CreateRequest(), id.ToString(), CancellationToken.None);
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), id.ToString(), CancellationToken.None);
 
         var response = result as OkObjectResult;
         Assert.That(response, Is.Not.Null);
@@ -87,7 +98,7 @@ public sealed class ReportStatusFunctionTests
     {
         var id = Guid.NewGuid();
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(id, It.IsAny<CancellationToken>())).ReturnsAsync(new ReportStatusRecord
+        repository.Setup(item => item.GetOwnedAsync(id, It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(new ReportStatusRecord
         {
             Id = id,
             ReportType = "Sales",
@@ -107,7 +118,7 @@ public sealed class ReportStatusFunctionTests
         });
         var function = new ReportStatusFunction(repository.Object, NullLogger<ReportStatusFunction>.Instance);
 
-        var result = await function.Run(CreateRequest(), id.ToString(), CancellationToken.None);
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), id.ToString(), CancellationToken.None);
 
         var response = result as OkObjectResult;
         Assert.That(response, Is.Not.Null);
@@ -160,10 +171,10 @@ public sealed class ReportStatusFunctionTests
     public async Task Run_WhenRepositoryFails_ReturnsServiceUnavailable()
     {
         var repository = new Mock<IReportStatusRepository>();
-        repository.Setup(item => item.GetAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("secret"));
+        repository.Setup(item => item.GetOwnedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("secret"));
         var function = new ReportStatusFunction(repository.Object, NullLogger<ReportStatusFunction>.Instance);
 
-        var result = await function.Run(CreateRequest(), Guid.NewGuid().ToString(), CancellationToken.None);
+        var result = await function.Run(CreateRequest(), AuthenticationTestSupport.Authenticated("user-a"), Guid.NewGuid().ToString(), CancellationToken.None);
 
         var error = result as ObjectResult;
         Assert.That(error!.StatusCode, Is.EqualTo(StatusCodes.Status503ServiceUnavailable));

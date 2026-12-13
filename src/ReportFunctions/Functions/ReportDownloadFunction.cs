@@ -4,6 +4,7 @@ using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Logging;
 using ReportFunctions.Models;
 using ReportFunctions.Services;
+using ReportFunctions.Security;
 
 namespace ReportFunctions.Functions;
 
@@ -31,9 +32,15 @@ public sealed class ReportDownloadFunction
     [Function("DownloadReport")]
     public async Task<IActionResult> Run(
         [HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "reports/{id}/download")] HttpRequest request,
+        FunctionContext functionContext,
         string id,
         CancellationToken cancellationToken)
     {
+        if (!AuthenticatedIdentityAccessor.TryGet(functionContext, out var identity))
+        {
+            return AuthenticationRequired();
+        }
+
         if (!Guid.TryParse(id, out var reportId) || reportId == Guid.Empty)
         {
             return new BadRequestObjectResult(new { error = "Report ID must be a valid identifier." });
@@ -42,7 +49,7 @@ public sealed class ReportDownloadFunction
         ReportStatusRecord? record;
         try
         {
-            record = await reportStatusRepository.GetAsync(reportId, cancellationToken);
+            record = await reportStatusRepository.GetOwnedAsync(reportId, identity!.Subject, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -123,6 +130,8 @@ public sealed class ReportDownloadFunction
             throw;
         }
     }
+
+    private static UnauthorizedObjectResult AuthenticationRequired() => new(new { error = "Authentication is required." });
 
     private static ObjectResult ServiceUnavailable() => new(new { error = "Report download is temporarily unavailable." })
     {

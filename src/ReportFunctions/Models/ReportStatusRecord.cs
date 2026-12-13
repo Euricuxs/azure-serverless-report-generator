@@ -8,6 +8,8 @@ public sealed class ReportStatusRecord
 
     public string ReportType { get; init; } = string.Empty;
 
+    public string? OwnerId { get; init; }
+
     public ReportStatus Status { get; set; }
 
     public DateTimeOffset CreatedAt { get; init; }

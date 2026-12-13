@@ -60,6 +60,23 @@ public sealed class AzureTableReportStatusRepository : IReportStatusRepository
         }
     }
 
+    public async Task<ReportStatusRecord?> GetOwnedAsync(
+        Guid reportId,
+        string ownerId,
+        CancellationToken cancellationToken = default)
+    {
+        if (reportId == Guid.Empty || string.IsNullOrWhiteSpace(ownerId))
+        {
+            return null;
+        }
+
+        var record = await GetAsync(reportId, cancellationToken);
+        return record is not null &&
+               !string.IsNullOrWhiteSpace(record.OwnerId) &&
+               string.Equals(record.OwnerId, ownerId, StringComparison.Ordinal)
+            ? record
+            : null;
+    }
     public async Task<ReportStatusClaimResult> TryClaimProcessingAsync(
         Guid reportId,
         string leaseId,
@@ -252,6 +269,7 @@ public sealed class AzureTableReportStatusRepository : IReportStatusRepository
             ["AttemptCount"] = record.AttemptCount
         };
 
+        AddIfPresent(entity, "OwnerId", record.OwnerId);
         AddIfPresent(entity, "StartedAt", record.StartedAt);
         AddIfPresent(entity, "CompletedAt", record.CompletedAt);
         AddIfPresent(entity, "ProcessingLeaseId", record.ProcessingLeaseId);
@@ -289,6 +307,7 @@ public sealed class AzureTableReportStatusRepository : IReportStatusRepository
             Id = Guid.Parse(entity.RowKey),
             ETag = entity.ETag.ToString(),
             ReportType = entity.GetString("ReportType") ?? string.Empty,
+            OwnerId = entity.GetString("OwnerId"),
             Status = status,
             CreatedAt = entity.GetDateTimeOffset("CreatedAt") ?? default,
             StartedAt = entity.GetDateTimeOffset("StartedAt"),

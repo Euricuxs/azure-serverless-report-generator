@@ -14,6 +14,19 @@ namespace ReportFunctions.Tests;
 public sealed class ReportSubmissionFunctionTests
 {
     [Test]
+    public async Task Run_WithoutAuthenticatedIdentity_ReturnsUnauthorizedWithoutCreatingOrEnqueueing()
+    {
+        var queue = new Mock<IReportJobQueue>();
+        var repository = new Mock<IReportStatusRepository>();
+        var function = CreateFunction(queue, repository);
+
+        var result = await function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), AuthenticationTestSupport.Anonymous(), CancellationToken.None);
+
+        Assert.That(result, Is.TypeOf<UnauthorizedObjectResult>());
+        repository.Verify(item => item.CreatePendingAsync(It.IsAny<ReportStatusRecord>(), It.IsAny<CancellationToken>()), Times.Never);
+        queue.Verify(item => item.EnqueueAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     public async Task Run_WithValidRequest_EnqueuesPendingJobAndReturnsAccepted()
     {
         var queue = new Mock<IReportJobQueue>();
@@ -21,7 +34,7 @@ public sealed class ReportSubmissionFunctionTests
         var request = CreateRequest("{\"reportType\":\"Sales\"}");
         var cancellationToken = new CancellationTokenSource().Token;
 
-        var result = await function.Run(request, cancellationToken);
+        var result = await function.Run(request, AuthenticationTestSupport.Authenticated("user-a"), cancellationToken);
 
         var accepted = result as ObjectResult;
         Assert.That(accepted, Is.Not.Null);
@@ -47,7 +60,7 @@ public sealed class ReportSubmissionFunctionTests
         var function = CreateFunction(queue);
         var request = CreateRequest(body);
 
-        var result = await function.Run(request, CancellationToken.None);
+        var result = await function.Run(request, AuthenticationTestSupport.Authenticated("user-a"), CancellationToken.None);
 
         Assert.That(result, Is.TypeOf<BadRequestObjectResult>());
         Assert.That(((BadRequestObjectResult)result).StatusCode, Is.EqualTo(StatusCodes.Status400BadRequest));
@@ -61,7 +74,7 @@ public sealed class ReportSubmissionFunctionTests
         var function = CreateFunction(queue);
         var request = CreateRequest("{\"reportType\":null}");
 
-        var result = await function.Run(request, CancellationToken.None);
+        var result = await function.Run(request, AuthenticationTestSupport.Authenticated("user-a"), CancellationToken.None);
 
         Assert.That(result, Is.TypeOf<BadRequestObjectResult>());
         Assert.That(((BadRequestObjectResult)result).StatusCode, Is.EqualTo(StatusCodes.Status400BadRequest));
@@ -76,7 +89,7 @@ public sealed class ReportSubmissionFunctionTests
         var longReportType = new string('x', 101);
         var request = CreateRequest($"{{\"reportType\":\"{longReportType}\"}}");
 
-        var result = await function.Run(request, CancellationToken.None);
+        var result = await function.Run(request, AuthenticationTestSupport.Authenticated("user-a"), CancellationToken.None);
 
         Assert.That(result, Is.TypeOf<BadRequestObjectResult>());
         Assert.That(((BadRequestObjectResult)result).StatusCode, Is.EqualTo(StatusCodes.Status400BadRequest));
@@ -90,7 +103,7 @@ public sealed class ReportSubmissionFunctionTests
         var function = CreateFunction(queue);
         var request = CreateRequest("{\"reportType\":\"  Sales  \"}");
 
-        var result = await function.Run(request, CancellationToken.None);
+        var result = await function.Run(request, AuthenticationTestSupport.Authenticated("user-a"), CancellationToken.None);
 
         Assert.That(result, Is.TypeOf<ObjectResult>());
         queue.Verify(
@@ -113,7 +126,7 @@ public sealed class ReportSubmissionFunctionTests
         var request = CreateRequest("{\"reportType\":\"Sales\"}");
 
         var exception = Assert.ThrowsAsync<OperationCanceledException>(async () =>
-            await function.Run(request, cancellationSource.Token));
+            await function.Run(request, AuthenticationTestSupport.Authenticated("user-a"), cancellationSource.Token));
 
         Assert.That(exception, Is.Not.Null);
         queue.Verify(
@@ -131,7 +144,7 @@ public sealed class ReportSubmissionFunctionTests
         var function = CreateFunction(queue);
         var request = CreateRequest("{\"reportType\":\"Sales\"}");
 
-        var result = await function.Run(request, CancellationToken.None);
+        var result = await function.Run(request, AuthenticationTestSupport.Authenticated("user-a"), CancellationToken.None);
 
         var error = result as ObjectResult;
         Assert.That(error, Is.Not.Null);
@@ -154,7 +167,7 @@ public sealed class ReportSubmissionFunctionTests
             .Returns(Task.CompletedTask);
         var function = CreateFunction(queue, statusRepository);
 
-        var result = await function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), CancellationToken.None);
+        var result = await function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), AuthenticationTestSupport.Authenticated("user-a"), CancellationToken.None);
 
         Assert.That(((ObjectResult)result).StatusCode, Is.EqualTo(StatusCodes.Status500InternalServerError));
         statusRepository.Verify(item => item.MarkSubmissionFailedAsync(
@@ -179,7 +192,7 @@ public sealed class ReportSubmissionFunctionTests
             .ThrowsAsync(new InvalidOperationException("Table unavailable."));
         var function = CreateFunction(queue, statusRepository);
 
-        var result = await function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), CancellationToken.None);
+        var result = await function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), AuthenticationTestSupport.Authenticated("user-a"), CancellationToken.None);
 
         var error = (ObjectResult)result;
         Assert.That(error.StatusCode, Is.EqualTo(StatusCodes.Status503ServiceUnavailable));
@@ -204,7 +217,7 @@ public sealed class ReportSubmissionFunctionTests
         var function = CreateFunction(queue, statusRepository);
 
         var exception = Assert.ThrowsAsync<OperationCanceledException>(() =>
-            function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), cancellationSource.Token));
+            function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), AuthenticationTestSupport.Authenticated("user-a"), cancellationSource.Token));
 
         Assert.That(exception!.CancellationToken, Is.EqualTo(cancellationSource.Token));
         statusRepository.Verify(item => item.MarkSubmissionFailedAsync(
@@ -230,7 +243,7 @@ public sealed class ReportSubmissionFunctionTests
             .Returns(Task.CompletedTask);
         var function = CreateFunction(queue, statusRepository);
 
-        var result = await function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), CancellationToken.None);
+        var result = await function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), AuthenticationTestSupport.Authenticated("user-a"), CancellationToken.None);
 
         Assert.That(((ObjectResult)result).StatusCode, Is.EqualTo(StatusCodes.Status500InternalServerError));
         Assert.Multiple(() =>

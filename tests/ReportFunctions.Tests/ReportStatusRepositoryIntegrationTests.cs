@@ -44,6 +44,7 @@ public sealed class ReportStatusRepositoryIntegrationTests
         {
             Id = id,
             ReportType = "Sales",
+            OwnerId = "user-a",
             Status = ReportStatus.Pending,
             CreatedAt = createdAt,
             LastUpdatedAt = createdAt
@@ -60,12 +61,17 @@ public sealed class ReportStatusRepositoryIntegrationTests
             10);
         await repository.MarkCompletedAsync(id, "lease-1", completedReference, claimTime.AddSeconds(2));
         var final = await repository.GetAsync(id);
+        var owned = await repository.GetOwnedAsync(id, "user-a");
+        var otherOwner = await repository.GetOwnedAsync(id, "user-b");
 
         Assert.Multiple(() =>
         {
             Assert.That(first.Outcome, Is.EqualTo(ReportStatusClaimOutcome.Claimed));
             Assert.That(active.Outcome, Is.EqualTo(ReportStatusClaimOutcome.ActiveLease));
             Assert.That(final!.Status, Is.EqualTo(ReportStatus.Completed));
+            Assert.That(final.OwnerId, Is.EqualTo("user-a"));
+            Assert.That(owned, Is.Not.Null);
+            Assert.That(otherOwner, Is.Null);
             Assert.That(final.BlobName, Is.EqualTo(completedReference.BlobName));
             Assert.That(final.ContentLength, Is.EqualTo(10));
             Assert.That(final.ProcessingLeaseId, Is.Null);
@@ -101,6 +107,7 @@ public sealed class ReportStatusRepositoryIntegrationTests
         {
             Id = competingId,
             ReportType = "Sales",
+            OwnerId = "user-a",
             Status = ReportStatus.Pending,
             CreatedAt = competingCreatedAt,
             LastUpdatedAt = competingCreatedAt
@@ -121,6 +128,7 @@ public sealed class ReportStatusRepositoryIntegrationTests
         {
             Id = id,
             ReportType = "Sales",
+            OwnerId = "user-a",
             Status = ReportStatus.Pending,
             CreatedAt = now,
             LastUpdatedAt = now

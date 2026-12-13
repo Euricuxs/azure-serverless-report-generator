@@ -6,6 +6,9 @@
     "ReportStorage__ConnectionString": "UseDevelopmentStorage=true",
     "ReportStorage__ContainerName": "reports",
     "ReportStatusStorage__ConnectionString": "UseDevelopmentStorage=true",
-    "ReportStatusStorage__TableName": "reportstatuses"
+    "ReportStatusStorage__TableName": "reportstatuses",
+    "Authentication__Issuer": "AzureServerlessReportGenerator.Local",
+    "Authentication__Audience": "AzureServerlessReportGenerator.Api",
+    "Authentication__SigningKey": "<replace-with-a-local-key-at-least-32-bytes>"
   }
 }
