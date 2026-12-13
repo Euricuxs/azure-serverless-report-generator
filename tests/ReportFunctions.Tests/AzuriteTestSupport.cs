@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
+using Azure.Data.Tables;
 using Azure.Storage.Blobs;
 using Azure.Storage.Queues;
 
@@ -16,10 +17,18 @@ internal static class AzuriteTestSupport
     public const string DefaultContainerName = "reports";
     private const int BlobServicePort = 10000;
     private const int QueueServicePort = 10001;
+    private const int TableServicePort = 10002;
 
     public static Task<bool> IsBlobServiceAvailableAsync() => IsPortAvailableAsync(BlobServicePort);
 
     public static Task<bool> IsQueueServiceAvailableAsync() => IsPortAvailableAsync(QueueServicePort);
+
+    public static Task<bool> IsTableServiceAvailableAsync() => IsPortAvailableAsync(TableServicePort);
+
+    public static TableServiceClient CreateTableServiceClient() => new(ConnectionString);
+
+    public static TableClient CreateTableClient(string tableName) =>
+        CreateTableServiceClient().GetTableClient(tableName);
 
     public static BlobServiceClient CreateBlobServiceClient()
     {
@@ -175,9 +184,12 @@ internal sealed class FunctionsHostProcess : IAsyncDisposable
     private readonly Task standardOutputTask;
     private readonly Task standardErrorTask;
 
-    private FunctionsHostProcess(Process process)
+    public string StatusTableName { get; }
+
+    private FunctionsHostProcess(Process process, string statusTableName)
     {
         this.process = process;
+        StatusTableName = statusTableName;
         standardOutputTask = CaptureAsync(process.StandardOutput);
         standardErrorTask = CaptureAsync(process.StandardError);
     }
@@ -195,7 +207,8 @@ internal sealed class FunctionsHostProcess : IAsyncDisposable
 
     public static async Task<FunctionsHostProcess> StartAsync(
         int port,
-        string containerName = AzuriteTestSupport.DefaultContainerName)
+        string containerName = AzuriteTestSupport.DefaultContainerName,
+        string? statusTableName = null)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -215,6 +228,9 @@ internal sealed class FunctionsHostProcess : IAsyncDisposable
         startInfo.Environment["FUNCTIONS_WORKER_RUNTIME"] = "dotnet-isolated";
         startInfo.Environment["ReportStorage__ConnectionString"] = AzuriteTestSupport.ConnectionString;
         startInfo.Environment["ReportStorage__ContainerName"] = containerName;
+        startInfo.Environment["ReportStatusStorage__ConnectionString"] = AzuriteTestSupport.ConnectionString;
+        statusTableName ??= $"reportstatuses{Guid.NewGuid():N}";
+        startInfo.Environment["ReportStatusStorage__TableName"] = statusTableName;
 
         Process process;
 
@@ -230,7 +246,7 @@ internal sealed class FunctionsHostProcess : IAsyncDisposable
                 exception);
         }
 
-        var host = new FunctionsHostProcess(process);
+        var host = new FunctionsHostProcess(process, statusTableName);
 
         try
         {

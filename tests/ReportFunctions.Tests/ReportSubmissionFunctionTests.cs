@@ -138,10 +138,128 @@ public sealed class ReportSubmissionFunctionTests
         Assert.That(error!.StatusCode, Is.EqualTo(StatusCodes.Status500InternalServerError));
     }
 
-    private static ReportSubmissionFunction CreateFunction(Mock<IReportJobQueue> queue)
+    [Test]
+    public async Task Run_WhenConfirmedQueueRejectionAndStatusPersistenceSucceeds_RecordsSubmissionFailed()
     {
+        var queue = new Mock<IReportJobQueue>();
+        queue
+            .Setup(item => item.EnqueueAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new QueueSubmissionException("Queue rejected.", QueueSubmissionStage.EnsureQueue));
+        var statusRepository = new Mock<IReportStatusRepository>();
+        statusRepository
+            .Setup(item => item.CreatePendingAsync(It.IsAny<ReportStatusRecord>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        statusRepository
+            .Setup(item => item.MarkSubmissionFailedAsync(It.IsAny<Guid>(), "QueueSubmissionFailed", It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var function = CreateFunction(queue, statusRepository);
+
+        var result = await function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), CancellationToken.None);
+
+        Assert.That(((ObjectResult)result).StatusCode, Is.EqualTo(StatusCodes.Status500InternalServerError));
+        statusRepository.Verify(item => item.MarkSubmissionFailedAsync(
+            It.IsAny<Guid>(),
+            "QueueSubmissionFailed",
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Test]
+    public async Task Run_WhenConfirmedQueueRejectionAndStatusPersistenceFails_ReturnsServiceUnavailable()
+    {
+        var queue = new Mock<IReportJobQueue>();
+        queue
+            .Setup(item => item.EnqueueAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new QueueSubmissionException("Queue rejected.", QueueSubmissionStage.EnsureQueue));
+        var statusRepository = new Mock<IReportStatusRepository>();
+        statusRepository
+            .Setup(item => item.CreatePendingAsync(It.IsAny<ReportStatusRecord>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        statusRepository
+            .Setup(item => item.MarkSubmissionFailedAsync(It.IsAny<Guid>(), "QueueSubmissionFailed", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("Table unavailable."));
+        var function = CreateFunction(queue, statusRepository);
+
+        var result = await function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), CancellationToken.None);
+
+        var error = (ObjectResult)result;
+        Assert.That(error.StatusCode, Is.EqualTo(StatusCodes.Status503ServiceUnavailable));
+        Assert.That(error.Value!.ToString(), Does.Not.Contain("Table unavailable"));
+    }
+    [Test]
+    public void Run_WhenConfirmedQueueRejectionStatusPersistenceIsCancelled_PropagatesCancellation()
+    {
+        using var cancellationSource = new CancellationTokenSource();
+        var queue = new Mock<IReportJobQueue>();
+        queue
+            .Setup(item => item.EnqueueAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new QueueSubmissionException("Queue rejected.", QueueSubmissionStage.EnsureQueue));
+        var statusRepository = new Mock<IReportStatusRepository>();
+        statusRepository
+            .Setup(item => item.CreatePendingAsync(It.IsAny<ReportStatusRecord>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        statusRepository
+            .Setup(item => item.MarkSubmissionFailedAsync(It.IsAny<Guid>(), "QueueSubmissionFailed", It.IsAny<CancellationToken>()))
+            .Callback<Guid, string, CancellationToken>((_, _, _) => cancellationSource.Cancel())
+            .ThrowsAsync(new OperationCanceledException(cancellationSource.Token));
+        var function = CreateFunction(queue, statusRepository);
+
+        var exception = Assert.ThrowsAsync<OperationCanceledException>(() =>
+            function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), cancellationSource.Token));
+
+        Assert.That(exception!.CancellationToken, Is.EqualTo(cancellationSource.Token));
+        statusRepository.Verify(item => item.MarkSubmissionFailedAsync(
+            It.IsAny<Guid>(),
+            "QueueSubmissionFailed",
+            It.Is<CancellationToken>(token => token == cancellationSource.Token)), Times.Once);
+    }
+
+
+    [Test]
+    public async Task Run_WhenSendMessageOutcomeIsAmbiguous_RetainsPendingAndDoesNotMarkSubmissionFailed()
+    {
+        ReportStatusRecord? capturedRecord = null;
+        var queue = new Mock<IReportJobQueue>();
+        queue
+            .Setup(item => item.EnqueueAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()))
+            .Callback<ReportJob, CancellationToken>((job, _) => Assert.That(job.Id, Is.EqualTo(capturedRecord?.Id)))
+            .ThrowsAsync(new QueueSubmissionException("Message outcome unresolved.", QueueSubmissionStage.SendMessage));
+        var statusRepository = new Mock<IReportStatusRepository>();
+        statusRepository
+            .Setup(item => item.CreatePendingAsync(It.IsAny<ReportStatusRecord>(), It.IsAny<CancellationToken>()))
+            .Callback<ReportStatusRecord, CancellationToken>((record, _) => capturedRecord = record)
+            .Returns(Task.CompletedTask);
+        var function = CreateFunction(queue, statusRepository);
+
+        var result = await function.Run(CreateRequest("{\"reportType\":\"Sales\"}"), CancellationToken.None);
+
+        Assert.That(((ObjectResult)result).StatusCode, Is.EqualTo(StatusCodes.Status500InternalServerError));
+        Assert.Multiple(() =>
+        {
+            Assert.That(capturedRecord, Is.Not.Null);
+            Assert.That(capturedRecord!.Status, Is.EqualTo(ReportStatus.Pending));
+            Assert.That(capturedRecord.Id, Is.Not.EqualTo(Guid.Empty));
+        });
+        statusRepository.Verify(item => item.MarkSubmissionFailedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        statusRepository.Verify(item => item.CreatePendingAsync(It.IsAny<ReportStatusRecord>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+
+    private static ReportSubmissionFunction CreateFunction(Mock<IReportJobQueue> queue, Mock<IReportStatusRepository>? statusRepository = null)
+    {
+        var repository = statusRepository ?? new Mock<IReportStatusRepository>();
+        if (statusRepository is null)
+        {
+            repository
+                .Setup(item => item.CreatePendingAsync(It.IsAny<ReportStatusRecord>(), It.IsAny<CancellationToken>()))
+                .Returns(Task.CompletedTask);
+            repository
+                .Setup(item => item.MarkSubmissionFailedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Returns(Task.CompletedTask);
+        }
+
         return new ReportSubmissionFunction(
             queue.Object,
+            repository.Object,
             NullLogger<ReportSubmissionFunction>.Instance);
     }
 

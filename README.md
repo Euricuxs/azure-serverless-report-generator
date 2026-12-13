@@ -164,7 +164,7 @@ Unit tests do not require Azurite:
 dotnet test .\AzureServerlessReportGenerator.sln --configuration Release --no-restore --filter "Category!=Integration"
 ```
 
-Integration tests require the local Azurite Blob and Queue services and the Azure Functions Core Tools v4:
+Integration tests require the local Azurite Blob, Queue, and Table services and the Azure Functions Core Tools v4:
 
 ```powershell
 docker compose -f infrastructure/docker-compose.yml up -d
@@ -172,7 +172,7 @@ docker compose -f infrastructure/docker-compose.yml up -d
 dotnet test .\AzureServerlessReportGenerator.sln --configuration Release --no-restore --filter "Category=Integration"
 ```
 
-The integration tests fail fast with a visible skip when Azurite is unavailable. They verify Queue Storage Base64 handling, successful queue consumption, retries, poison-queue routing, direct Blob uploads, byte-preserving CSV storage, content type, deterministic Blob naming, overwrite behavior, and the actual Functions Host flow from a valid Sales queue message to a stored Blob. The Queue Trigger host test starts a temporary local Functions host with valid Blob configuration and uses bounded timeouts.
+The integration tests fail fast with a visible skip when Azurite is unavailable. They verify Queue Storage Base64 handling, Table-backed status persistence and leases, successful queue consumption, retries, poison-queue routing, direct Blob uploads, byte-preserving CSV storage, content type, deterministic Blob naming, overwrite behavior, and the actual Functions Host flow from a valid Sales queue message to a stored Blob and Completed status. The Queue Trigger host test starts a temporary local Functions host with valid Blob configuration and uses bounded timeouts.
 
 Stop Azurite when finished:
 
@@ -209,7 +209,7 @@ dotnet restore .\AzureServerlessReportGenerator.sln
 dotnet build .\AzureServerlessReportGenerator.sln
 ```
 
-If the Functions host reports storage-connection errors, confirm that the Azurite container is running and that ports `10000`, `10001`, and `10002` are available. The health endpoint itself does not use a Blob, Queue, or Table binding, but the local Functions host still expects `AzureWebJobsStorage` to be configured.
+If the Functions host reports storage-connection errors, confirm that the Azurite container is running and that ports `10000`, `10001`, and `10002` are available. The health endpoint itself does not use a Blob, Queue, or Table binding, but the local Functions host still expects `AzureWebJobsStorage`, Blob configuration, and status-table configuration to be available.
 
 ## Local-only and cost statement
 
@@ -227,4 +227,12 @@ Blob names use the deterministic form `reports/{ReportJob.Id:N}.csv`. Reprocessi
 
 Generated CSV reports are stored in the configured Blob Storage container through `IReportStorage` and `AzureBlobReportStorage`. The Queue Trigger does not depend directly on Azure Blob SDK types. Blob Storage configuration is validated at startup, and connection strings remain in ignored `local.settings.json` files or environment variables rather than tracked source files.
 
-The local Azurite Blob service listens on `127.0.0.1:10000`. Generated files are stored in the configured container, using the deterministic Blob name `reports/{ReportJob.Id:N}.csv`. The current implementation uses in-memory `byte[]` content and explicit overwrite semantics; large-file streaming, report status persistence, and download endpoints are not implemented.
+The local Azurite Blob service listens on `127.0.0.1:10000`. Generated files are stored in the configured container, using the deterministic Blob name `reports/{ReportJob.Id:N}.csv`. The current implementation uses in-memory `byte[]` content and explicit overwrite semantics; large-file streaming and download endpoints are not implemented. Report status persistence is covered by Phase 2.4.
+
+## Phase 2.4: Report status tracking
+
+Report submissions now persist status records in Azure Table Storage and can be queried with `GET /api/reports/{id}`. The local configuration uses `ReportStatusStorage__ConnectionString=UseDevelopmentStorage=true` and `ReportStatusStorage__TableName=reportstatuses`; the Azurite Table service listens on port `10002`.
+
+Statuses are `Pending`, `Processing`, `Completed`, `Failed`, and `SubmissionFailed`. Queue processing claims a 45-second Table-backed lease using ETags, which exceeds the existing 30-second queue visibility timeout. A duplicate delivery that becomes visible while the lease is active is retried; an expired lease may be reclaimed. The fixed lease is not renewed, so processing is still expected to complete within 45 seconds to avoid duplicate work. A report becomes `Completed` only after the deterministic Blob upload succeeds. Ordinary processing failures are rethrown for the existing five-dequeue Queue retry policy. A known report is marked `Failed` by the `report-jobs-poison` trigger after it reaches the poison queue. Table Storage failures from the poison trigger propagate so the host can retry the invocation; because the source queue already ends in `-poison`, no additional automatic poison queue is guaranteed. A valid poison message with no matching status record is logged and acknowledged without creating a record. Malformed messages or messages without a usable report ID are safely logged and acknowledged.
+
+Queue submission classification is operation-based: failures while `CreateIfNotExistsAsync` runs are confirmed rejections because `SendMessageAsync` has not started, while every failure from `SendMessageAsync` is treated as ambiguous because an HTTP status alone cannot prove that the message was not accepted. Timeouts, network failures, and exceptions without an HTTP status are therefore ambiguous during message send. Caller cancellation is propagated. `POST /api/reports` writes `Pending` before queue submission. A confirmed queue rejection is recorded as `SubmissionFailed`; an ambiguous queue outcome remains `Pending` because the message may have been accepted. Table and Queue operations are not transactional, and idempotency, automatic reconciliation, authentication, SAS URLs, and report downloads are not part of this phase.

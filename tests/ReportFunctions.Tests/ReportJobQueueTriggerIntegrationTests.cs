@@ -17,10 +17,11 @@ public sealed class ReportJobQueueTriggerIntegrationTests
     public async Task RequireAzuriteAsync()
     {
         if (!await AzuriteTestSupport.IsQueueServiceAvailableAsync() ||
-            !await AzuriteTestSupport.IsBlobServiceAvailableAsync())
+            !await AzuriteTestSupport.IsBlobServiceAvailableAsync() ||
+            !await AzuriteTestSupport.IsTableServiceAvailableAsync())
         {
             Assert.Ignore(
-                "Azurite Queue and Blob services are required at 127.0.0.1:10001 and 127.0.0.1:10000. Start them with " +
+                "Azurite Queue, Blob, and Table services are required at 127.0.0.1:10001, 127.0.0.1:10000, and 127.0.0.1:10002. Start them with " +
                 "docker compose -f infrastructure/docker-compose.yml up -d before running Integration tests.");
         }
     }
@@ -49,6 +50,22 @@ public sealed class ReportJobQueueTriggerIntegrationTests
 
         try
         {
+            var statusRepository = new AzureTableReportStatusRepository(
+                AzuriteTestSupport.CreateTableClient(host.StatusTableName),
+                Microsoft.Extensions.Options.Options.Create(new ReportFunctions.Configuration.ReportStatusStorageOptions
+                {
+                    ConnectionString = AzuriteTestSupport.ConnectionString,
+                    TableName = host.StatusTableName
+                }));
+            await statusRepository.CreatePendingAsync(new ReportStatusRecord
+            {
+                Id = reportJob.Id,
+                ReportType = reportJob.ReportType,
+                Status = ReportStatus.Pending,
+                CreatedAt = reportJob.CreatedAt,
+                LastUpdatedAt = reportJob.CreatedAt
+            });
+
             var producer = new AzureQueueReportJobQueue(AzuriteTestSupport.ConnectionString);
             await producer.EnqueueAsync(reportJob);
 
@@ -71,8 +88,11 @@ public sealed class ReportJobQueueTriggerIntegrationTests
             var properties = await blob.GetPropertiesAsync();
             var download = await blob.DownloadContentAsync();
 
+            var finalStatus = await statusRepository.GetAsync(reportJob.Id);
+
             Assert.Multiple(() =>
             {
+                Assert.That(finalStatus!.Status, Is.EqualTo(ReportStatus.Completed));
                 Assert.That(host.Output, Does.Contain("ProcessReportJob"));
                 Assert.That(host.Output, Does.Contain("Succeeded"));
                 Assert.That(host.Output, Does.Contain(containerName));
@@ -126,28 +146,25 @@ public sealed class ReportJobQueueTriggerIntegrationTests
         await queue.SendMessageAsync(invalidJson);
         await queue.SendMessageAsync(invalidJobJson);
 
-        var invalidJsonMessage = EncodeBase64(invalidJson);
-        var invalidJobMessage = EncodeBase64(invalidJobJson);
-        var poisonQueue = AzuriteTestSupport.CreateQueueClient(
-            $"{AzureQueueReportJobQueue.QueueName}-poison",
-            QueueMessageEncoding.None);
-
         await AzuriteTestSupport.WaitUntilAsync(
-            async () =>
-            {
-                var messages = await poisonQueue.PeekMessagesAsync(maxMessages: 32);
-                var messageTexts = messages.Value.Select(message => message.MessageText).ToHashSet(StringComparer.Ordinal);
-                return messageTexts.Contains(invalidJsonMessage) && messageTexts.Contains(invalidJobMessage);
-            },
+            () => Task.FromResult(
+                host.Output.Contains("could not be deserialized", StringComparison.Ordinal) &&
+                host.Output.Contains("failed validation", StringComparison.Ordinal) &&
+                host.Output.Contains("could not be associated with a report ID", StringComparison.Ordinal) &&
+                host.Output.Contains("contained no usable report ID", StringComparison.Ordinal)),
             TimeSpan.FromMinutes(3),
             TimeSpan.FromSeconds(1),
-            "invalid messages to reach report-jobs-poison after retrying");
+            "the invalid messages to reach the main and poison queue triggers");
 
-        Assert.That(host.Output, Does.Contain("could not be deserialized"));
-        Assert.That(host.Output, Does.Contain("failed validation"));
-        Assert.That(host.Output, Does.Contain("MaxDequeueCount"));
+        Assert.Multiple(() =>
+        {
+            Assert.That(host.Output, Does.Contain("could not be deserialized"));
+            Assert.That(host.Output, Does.Contain("failed validation"));
+            Assert.That(host.Output, Does.Contain("could not be associated with a report ID"));
+            Assert.That(host.Output, Does.Contain("contained no usable report ID"));
+            Assert.That(host.Output, Does.Contain("MaxDequeueCount"));
+        });
     }
-
     private static async Task AssertCleanupAsync(string containerName, Exception? testException)
     {
         var cleanupException = await AzuriteTestSupport.TryDeleteBlobContainerAsync(containerName);
@@ -169,6 +186,7 @@ public sealed class ReportJobQueueTriggerIntegrationTests
         listener.Start();
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
+
 
     private static string EncodeBase64(string message) =>
         Convert.ToBase64String(Encoding.UTF8.GetBytes(message));

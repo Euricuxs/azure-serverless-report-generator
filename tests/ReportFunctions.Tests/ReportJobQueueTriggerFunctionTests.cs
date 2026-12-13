@@ -26,6 +26,103 @@ public sealed class ReportJobQueueTriggerFunctionTests
     }
 
     [Test]
+    public void ProcessingLeaseDuration_ExceedsQueueVisibilityTimeout()
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(ReportJobQueueTriggerFunction.QueueVisibilityTimeout, Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(ReportJobQueueTriggerFunction.ProcessingLeaseDuration, Is.EqualTo(TimeSpan.FromSeconds(45)));
+            Assert.That(ReportJobQueueTriggerFunction.ProcessingLeaseDuration, Is.GreaterThan(ReportJobQueueTriggerFunction.QueueVisibilityTimeout));
+        });
+    }
+
+    [Test]
+    public void Run_WithActiveLease_ThrowsAndDoesNotGenerateOrStore()
+    {
+        var generator = new Mock<IReportCsvGenerator>();
+        var storage = new Mock<IReportStorage>();
+        var repository = new Mock<IReportStatusRepository>();
+        repository
+            .Setup(item => item.TryClaimProcessingAsync(
+                It.IsAny<Guid>(),
+                It.IsAny<string>(),
+                It.IsAny<DateTimeOffset>(),
+                It.IsAny<TimeSpan>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ReportStatusClaimResult(ReportStatusClaimOutcome.ActiveLease));
+        var function = new ReportJobQueueTriggerFunction(
+            generator.Object,
+            storage.Object,
+            repository.Object,
+            NullLogger<ReportJobQueueTriggerFunction>.Instance);
+
+        var exception = Assert.ThrowsAsync<InvalidOperationException>(() =>
+            function.Run(ReportJobJsonSerializer.Serialize(CreateValidJob()), CancellationToken.None));
+
+        Assert.That(exception!.Message, Does.Contain("currently being processed"));
+        generator.Verify(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()), Times.Never);
+        storage.Verify(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+
+    [TestCase(ReportStatusClaimOutcome.AlreadyCompleted)]
+    [TestCase(ReportStatusClaimOutcome.AlreadyFailed)]
+    [TestCase(ReportStatusClaimOutcome.SubmissionFailed)]
+    public void Run_WithTerminalClaimResult_DoesNotGenerateOrStore(ReportStatusClaimOutcome outcome)
+    {
+        var generator = new Mock<IReportCsvGenerator>();
+        var storage = new Mock<IReportStorage>();
+        var function = CreateFunction(generator.Object, storage.Object, outcome);
+
+        Assert.DoesNotThrowAsync(() => function.Run(ReportJobJsonSerializer.Serialize(CreateValidJob()), CancellationToken.None));
+
+        generator.Verify(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()), Times.Never);
+        storage.Verify(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [TestCase(ReportStatusClaimOutcome.Missing)]
+    public void Run_WithNonProcessingClaimFailure_DoesNotGenerateOrStore(ReportStatusClaimOutcome outcome)
+    {
+        var generator = new Mock<IReportCsvGenerator>();
+        var storage = new Mock<IReportStorage>();
+        var function = CreateFunction(generator.Object, storage.Object, outcome);
+
+        Assert.ThrowsAsync<InvalidDataException>(() => function.Run(ReportJobJsonSerializer.Serialize(CreateValidJob()), CancellationToken.None));
+
+        generator.Verify(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()), Times.Never);
+        storage.Verify(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Test]
+    public async Task Run_WithConcurrencyConflict_ThrowsRetryableExceptionAndDoesNotGenerateOrStore()
+    {
+        var generator = new Mock<IReportCsvGenerator>();
+        var storage = new Mock<IReportStorage>();
+        var function = CreateFunction(generator.Object, storage.Object, ReportStatusClaimOutcome.ConcurrencyConflict);
+
+        var exception = Assert.ThrowsAsync<InvalidOperationException>(() =>
+            function.Run(ReportJobJsonSerializer.Serialize(CreateValidJob()), CancellationToken.None));
+
+        Assert.That(exception!.Message, Does.Contain("claim conflicted"));
+        generator.Verify(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()), Times.Never);
+        storage.Verify(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Test]
+    public async Task Run_WithLeaseReclaimed_ContinuesProcessing()
+    {
+        var generator = new Mock<IReportCsvGenerator>();
+        generator.Setup(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new GeneratedReport("report.csv", ReportCsvGenerator.CsvContentType, [1]));
+        var storage = CreateSuccessfulStorage();
+        var function = CreateFunction(generator.Object, storage.Object, ReportStatusClaimOutcome.LeaseReclaimed);
+
+        await function.Run(ReportJobJsonSerializer.Serialize(CreateValidJob()), CancellationToken.None);
+
+        generator.Verify(item => item.GenerateAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()), Times.Once);
+        storage.Verify(item => item.StoreAsync(It.IsAny<ReportJob>(), It.IsAny<GeneratedReport>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+    [Test]
     public async Task Run_WithValidSerializedReportJob_GeneratesAndStoresReport()
     {
         var reportJob = CreateValidJob();
@@ -208,9 +305,32 @@ public sealed class ReportJobQueueTriggerFunctionTests
             function.Run(ReportJobJsonSerializer.Serialize(CreateValidJob()), cancellationSource.Token));
     }
 
-    private static ReportJobQueueTriggerFunction CreateFunction(IReportCsvGenerator generator, IReportStorage storage) =>
-        new(generator, storage, NullLogger<ReportJobQueueTriggerFunction>.Instance);
+    private static ReportJobQueueTriggerFunction CreateFunction(IReportCsvGenerator generator, IReportStorage storage, ReportStatusClaimOutcome claimOutcome = ReportStatusClaimOutcome.Claimed)
+    {
+        var statusRepository = new Mock<IReportStatusRepository>();
+        statusRepository
+            .Setup(item => item.TryClaimProcessingAsync(
+                It.IsAny<Guid>(),
+                It.IsAny<string>(),
+                It.IsAny<DateTimeOffset>(),
+                It.IsAny<TimeSpan>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ReportStatusClaimResult(claimOutcome));
+        statusRepository
+            .Setup(item => item.MarkCompletedAsync(
+                It.IsAny<Guid>(),
+                It.IsAny<string>(),
+                It.IsAny<ReportStorageReference>(),
+                It.IsAny<DateTimeOffset>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
 
+        return new ReportJobQueueTriggerFunction(
+            generator,
+            storage,
+            statusRepository.Object,
+            NullLogger<ReportJobQueueTriggerFunction>.Instance);
+    }
     private static Mock<IReportStorage> CreateSuccessfulStorage()
     {
         var storage = new Mock<IReportStorage>();

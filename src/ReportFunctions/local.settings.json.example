@@ -4,6 +4,8 @@
     "AzureWebJobsStorage": "UseDevelopmentStorage=true",
     "FUNCTIONS_WORKER_RUNTIME": "dotnet-isolated",
     "ReportStorage__ConnectionString": "UseDevelopmentStorage=true",
-    "ReportStorage__ContainerName": "reports"
+    "ReportStorage__ContainerName": "reports",
+    "ReportStatusStorage__ConnectionString": "UseDevelopmentStorage=true",
+    "ReportStatusStorage__TableName": "reportstatuses"
   }
 }

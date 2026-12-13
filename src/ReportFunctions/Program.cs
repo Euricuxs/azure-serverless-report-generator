@@ -1,3 +1,4 @@
+using Azure.Data.Tables;
 using Azure.Storage.Blobs;
 using Microsoft.Azure.Functions.Worker.Builder;
 using Microsoft.Extensions.Configuration;
@@ -24,6 +25,25 @@ builder.Services.AddSingleton<IReportJobQueue>(serviceProvider =>
     return new AzureQueueReportJobQueue(connectionString);
 });
 
+builder.Services.AddSingleton<IValidateOptions<ReportStatusStorageOptions>, ReportStatusStorageOptionsValidator>();
+builder.Services
+    .AddOptions<ReportStatusStorageOptions>()
+    .Bind(builder.Configuration.GetSection(ReportStatusStorageOptions.SectionName))
+    .ValidateOnStart();
+
+builder.Services.AddSingleton(serviceProvider =>
+{
+    var options = serviceProvider.GetRequiredService<IOptions<ReportStatusStorageOptions>>().Value;
+    return new TableServiceClient(options.ConnectionString);
+});
+builder.Services.AddSingleton(serviceProvider =>
+{
+    var options = serviceProvider.GetRequiredService<IOptions<ReportStatusStorageOptions>>().Value;
+    return serviceProvider.GetRequiredService<TableServiceClient>().GetTableClient(options.TableName);
+});
+builder.Services.AddSingleton<AzureTableReportStatusRepository>();
+builder.Services.AddSingleton<IReportStatusRepository>(serviceProvider =>
+    serviceProvider.GetRequiredService<AzureTableReportStatusRepository>());
 builder.Services.AddSingleton<IValidateOptions<ReportStorageOptions>, ReportStorageOptionsValidator>();
 builder.Services
     .AddOptions<ReportStorageOptions>()
