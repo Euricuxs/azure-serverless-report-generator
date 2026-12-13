@@ -337,3 +337,101 @@ public sealed class AzureBlobReportStorageUriWiringTests
         }
     }
 }
+
+[TestFixture]
+public sealed class AzureBlobReportStorageDownloadUnitTests
+{
+    [Test]
+    public void DownloadAsync_WithMismatchedContainer_RejectsLocationBeforeRequest()
+    {
+        var handler = new RecordingHandler();
+        var storage = CreateStorage(handler);
+
+        var exception = Assert.ThrowsAsync<ArgumentException>(() => storage.DownloadAsync(
+            new ReportStorageLocation("other-container", "reports/file.csv")));
+
+        Assert.That(exception!.Message, Does.Not.Contain("secret"));
+        Assert.That(handler.Requests, Is.Empty);
+    }
+
+    [TestCase("")]
+    [TestCase("/reports/file.csv")]
+    [TestCase("reports\\file.csv")]
+    [TestCase("reports/../file.csv")]
+    public void DownloadAsync_WithInvalidBlobName_RejectsLocationBeforeRequest(string blobName)
+    {
+        var handler = new RecordingHandler();
+        var storage = CreateStorage(handler);
+
+        Assert.ThrowsAsync<ArgumentException>(() => storage.DownloadAsync(
+            new ReportStorageLocation("reports", blobName)));
+
+        Assert.That(handler.Requests, Is.Empty);
+    }
+
+    [Test]
+    public void DownloadAsync_WhenCancelledBeforeRequest_PropagatesCancellation()
+    {
+        using var source = new CancellationTokenSource();
+        source.Cancel();
+        var handler = new RecordingHandler();
+        var storage = CreateStorage(handler);
+
+        Assert.ThrowsAsync<OperationCanceledException>(() => storage.DownloadAsync(
+            new ReportStorageLocation("reports", "reports/file.csv"),
+            source.Token));
+        Assert.That(handler.Requests, Is.Empty);
+    }
+
+    [Test]
+    public void DownloadAsync_WhenBlobIsMissing_ThrowsApplicationException()
+    {
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+        var storage = CreateStorage(handler);
+
+        Assert.ThrowsAsync<ReportBlobNotFoundException>(() => storage.DownloadAsync(
+            new ReportStorageLocation("reports", "reports/missing.csv")));
+    }
+
+    private static AzureBlobReportStorage CreateStorage(RecordingHandler handler)
+    {
+        var clientOptions = new BlobClientOptions
+        {
+            Transport = new Azure.Core.Pipeline.HttpClientTransport(handler)
+        };
+        clientOptions.Retry.MaxRetries = 0;
+        var connectionString =
+            "BlobEndpoint=https://storage.example.test:8443/;" +
+            "SharedAccessSignature=sv=2023-11-03&se=2030-01-01T00%3A00%3A00Z&sp=r&sig=secret-signature";
+        return new AzureBlobReportStorage(
+            new BlobServiceClient(connectionString, clientOptions),
+            Options.Create(new ReportStorageOptions
+            {
+                ConnectionString = connectionString,
+                ContainerName = "reports"
+            }));
+    }
+
+    private sealed class RecordingHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> responseFactory;
+
+        public RecordingHandler(Func<HttpRequestMessage, HttpResponseMessage>? responseFactory = null)
+        {
+            this.responseFactory = responseFactory ?? (_ => new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(Array.Empty<byte>())
+            });
+        }
+
+        public List<HttpRequestMessage> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            return Task.FromResult(responseFactory(request));
+        }
+    }
+}

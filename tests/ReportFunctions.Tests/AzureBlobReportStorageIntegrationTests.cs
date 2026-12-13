@@ -106,6 +106,66 @@ public sealed class AzureBlobReportStorageIntegrationTests
         }
     }
 
+    [Test]
+    public async Task DownloadAsync_StreamsExactBytesAndPreservesBlobMetadata()
+    {
+        var storage = CreateStorage();
+        var job = CreateJob();
+        var report = CreateSalesReport();
+        Exception? testException = null;
+
+        try
+        {
+            var reference = await storage.StoreAsync(job, report);
+            var download = await storage.DownloadAsync(
+                new ReportStorageLocation(reference.ContainerName, reference.BlobName));
+
+            await using (download.Content)
+            using (var reader = new MemoryStream())
+            {
+                await download.Content.CopyToAsync(reader);
+
+                Assert.Multiple(() =>
+                {
+                    Assert.That(reader.ToArray(), Is.EqualTo(report.Content));
+                    Assert.That(download.ContentType, Is.EqualTo(report.ContentType));
+                    Assert.That(download.ContentLength, Is.EqualTo(report.Content.LongLength));
+                });
+            }
+        }
+        catch (Exception exception)
+        {
+            testException = exception;
+            throw;
+        }
+        finally
+        {
+            await AssertCleanupAsync(testException);
+        }
+    }
+
+    [Test]
+    public async Task DownloadAsync_MissingBlobThrowsWithoutCreatingContainer()
+    {
+        var storage = CreateStorage();
+        Exception? testException = null;
+
+        try
+        {
+            Assert.ThrowsAsync<ReportBlobNotFoundException>(() => storage.DownloadAsync(
+                new ReportStorageLocation(containerName, "reports/missing.csv")));
+            Assert.That((await AzuriteTestSupport.CreateBlobContainerClient(containerName).ExistsAsync()).Value, Is.False);
+        }
+        catch (Exception exception)
+        {
+            testException = exception;
+            throw;
+        }
+        finally
+        {
+            await AssertCleanupAsync(testException);
+        }
+    }
     private AzureBlobReportStorage CreateStorage() => new(
         AzuriteTestSupport.CreateBlobServiceClient(),
         Options.Create(new ReportStorageOptions

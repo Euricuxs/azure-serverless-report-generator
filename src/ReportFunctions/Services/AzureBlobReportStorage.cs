@@ -1,3 +1,4 @@
+using Azure;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Microsoft.Extensions.Options;
@@ -63,6 +64,49 @@ public sealed class AzureBlobReportStorage : IReportStorage
             generatedReport.ContentType,
             generatedReport.Content.LongLength);
     }
+
+    public async Task<ReportStorageDownload> DownloadAsync(
+        ReportStorageLocation location,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(location);
+        ValidateLocation(location);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var blobClient = blobServiceClient
+            .GetBlobContainerClient(location.ContainerName)
+            .GetBlobClient(location.BlobName);
+
+        try
+        {
+            var response = await blobClient.DownloadStreamingAsync(cancellationToken: cancellationToken);
+            var download = response.Value;
+
+            return new ReportStorageDownload(
+                download.Content,
+                download.Details.ContentType,
+                download.Details.ContentLength);
+        }
+        catch (RequestFailedException exception) when (exception.Status == 404)
+        {
+            throw new ReportBlobNotFoundException();
+        }
+    }
+
+    private void ValidateLocation(ReportStorageLocation location)
+    {
+        if (!string.Equals(location.ContainerName, options.ContainerName, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("The report storage container is invalid.", nameof(location));
+        }
+
+        if (string.IsNullOrWhiteSpace(location.BlobName) ||
+            location.BlobName.StartsWith("/", StringComparison.Ordinal) ||
+            location.BlobName.Contains('\\', StringComparison.Ordinal) ||
+            location.BlobName.Any(char.IsControl) ||
+            location.BlobName.Split('/').Any(segment => segment is "." or ".."))
+        {
+            throw new ArgumentException("The report storage Blob name is invalid.", nameof(location));
+        }
+    }
 }
-
-

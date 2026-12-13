@@ -227,7 +227,7 @@ Blob names use the deterministic form `reports/{ReportJob.Id:N}.csv`. Reprocessi
 
 Generated CSV reports are stored in the configured Blob Storage container through `IReportStorage` and `AzureBlobReportStorage`. The Queue Trigger does not depend directly on Azure Blob SDK types. Blob Storage configuration is validated at startup, and connection strings remain in ignored `local.settings.json` files or environment variables rather than tracked source files.
 
-The local Azurite Blob service listens on `127.0.0.1:10000`. Generated files are stored in the configured container, using the deterministic Blob name `reports/{ReportJob.Id:N}.csv`. The current implementation uses in-memory `byte[]` content and explicit overwrite semantics; large-file streaming and download endpoints are not implemented. Report status persistence is covered by Phase 2.4.
+The local Azurite Blob service listens on `127.0.0.1:10000`. Generated files are stored in the configured container, using the deterministic Blob name `reports/{ReportJob.Id:N}.csv`. At Phase 2.3, report generation used in-memory `byte[]` content and download endpoints were not yet implemented. Phase 2.5 subsequently introduced streamed report downloads. Report status persistence is covered by Phase 2.4.
 
 ## Phase 2.4: Report status tracking
 
@@ -236,3 +236,29 @@ Report submissions now persist status records in Azure Table Storage and can be 
 Statuses are `Pending`, `Processing`, `Completed`, `Failed`, and `SubmissionFailed`. Queue processing claims a 45-second Table-backed lease using ETags, which exceeds the existing 30-second queue visibility timeout. A duplicate delivery that becomes visible while the lease is active is retried; an expired lease may be reclaimed. The fixed lease is not renewed, so processing is still expected to complete within 45 seconds to avoid duplicate work. A report becomes `Completed` only after the deterministic Blob upload succeeds. Ordinary processing failures are rethrown for the existing five-dequeue Queue retry policy. A known report is marked `Failed` by the `report-jobs-poison` trigger after it reaches the poison queue. Table Storage failures from the poison trigger propagate so the host can retry the invocation; because the source queue already ends in `-poison`, no additional automatic poison queue is guaranteed. A valid poison message with no matching status record is logged and acknowledged without creating a record. Malformed messages or messages without a usable report ID are safely logged and acknowledged.
 
 Queue submission classification is operation-based: failures while `CreateIfNotExistsAsync` runs are confirmed rejections because `SendMessageAsync` has not started, while every failure from `SendMessageAsync` is treated as ambiguous because an HTTP status alone cannot prove that the message was not accepted. Timeouts, network failures, and exceptions without an HTTP status are therefore ambiguous during message send. Caller cancellation is propagated. `POST /api/reports` writes `Pending` before queue submission. A confirmed queue rejection is recorded as `SubmissionFailed`; an ambiguous queue outcome remains `Pending` because the message may have been accepted. Table and Queue operations are not transactional, and idempotency, automatic reconciliation, authentication, SAS URLs, and report downloads are not part of this phase.
+## Phase 2.5: Report Download API
+
+Completed reports can be downloaded with:
+
+```text
+GET /api/reports/{id}/download
+```
+
+The endpoint first reads the report status from Table Storage and only retrieves the Blob when the status is `Completed`. The CSV is streamed from Blob Storage as an attachment using the deterministic filename `report-{id:N}.csv` and content type `text/csv; charset=utf-8`.
+
+Response behavior:
+
+- `200` when the completed report Blob exists.
+- `400` when the report ID is invalid or empty.
+- `404` when the report does not exist or a completed report's Blob is missing.
+- `409` when the report is `Pending` or `Processing`, returning `{ "error": "Report is not ready." }`.
+- `409` when the report is `Failed` or `SubmissionFailed`, returning `{ "error": "Report is not available." }`.
+- `503` when Table Storage or Blob Storage is temporarily unavailable.
+
+Example request:
+
+```powershell
+Invoke-WebRequest -Method Get -Uri "http://localhost:7071/api/reports/{id}/download" -OutFile .\report.csv
+```
+
+The endpoint remains anonymous. Anyone who obtains a valid report ID can retrieve that report after it reaches `Completed`. A report ID is not authentication or authorization; authentication, authorization, and report ownership checks are deferred to a future phase. The endpoint does not generate SAS URLs or expose Blob URIs.
