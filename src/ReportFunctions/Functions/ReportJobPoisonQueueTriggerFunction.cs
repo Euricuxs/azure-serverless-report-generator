@@ -45,22 +45,37 @@ public sealed class ReportJobPoisonQueueTriggerFunction
             return;
         }
 
-        try
-        {
-            await reportStatusRepository.MarkFailedAsync(
-                reportJob.Id,
-                "ProcessingFailed",
-                "The report exceeded the configured queue retry limit.",
-                cancellationToken);
+        var transition = await reportStatusRepository.TryMarkPoisonFailedAsync(
+            reportJob.Id,
+            "ProcessingFailed",
+            "The report exceeded the configured queue retry limit.",
+            DateTimeOffset.UtcNow,
+            cancellationToken);
 
-            logger.LogWarning("Report job {ReportJobId} was marked Failed after reaching the poison queue.", reportJob.Id);
-        }
-        catch (ReportStatusNotFoundException exception)
+        switch (transition.Outcome)
         {
-            logger.LogWarning(
-                exception,
-                "Poison report job {ReportJobId} has no status record; acknowledging the poison message without creating a record.",
-                reportJob.Id);
+            case ReportPoisonTransitionOutcome.MarkedFailed:
+                logger.LogWarning("Report job {ReportJobId} was marked Failed after reaching the poison queue.", reportJob.Id);
+                return;
+            case ReportPoisonTransitionOutcome.AlreadyCompleted:
+                logger.LogInformation("Poison report job {ReportJobId} was already Completed; preserving terminal status.", reportJob.Id);
+                return;
+            case ReportPoisonTransitionOutcome.AlreadyFailed:
+                logger.LogInformation("Poison report job {ReportJobId} was already Failed; preserving existing failure information.", reportJob.Id);
+                return;
+            case ReportPoisonTransitionOutcome.SubmissionFailed:
+                logger.LogInformation("Poison report job {ReportJobId} was already SubmissionFailed; preserving terminal status.", reportJob.Id);
+                return;
+            case ReportPoisonTransitionOutcome.ActiveLease:
+                logger.LogInformation("Poison report job {ReportJobId} found an active newer processing lease; acknowledging this old poison message without changing the report.", reportJob.Id);
+                return;
+            case ReportPoisonTransitionOutcome.Missing:
+                logger.LogWarning("Poison report job {ReportJobId} has no status record; acknowledging without creating a record.", reportJob.Id);
+                return;
+            case ReportPoisonTransitionOutcome.ConcurrencyConflict:
+                throw new ReportStatusConcurrencyException($"Poison failure transition conflicted for report job {reportJob.Id}.");
+            default:
+                throw new InvalidOperationException("The poison failure transition returned an unknown result.");
         }
     }
 }

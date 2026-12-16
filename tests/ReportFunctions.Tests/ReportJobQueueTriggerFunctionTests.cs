@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Azure.Functions.Worker;
 using NUnit.Framework;
 using Moq;
@@ -26,13 +27,27 @@ public sealed class ReportJobQueueTriggerFunctionTests
     }
 
     [Test]
-    public void ProcessingLeaseDuration_ExceedsQueueVisibilityTimeout()
+    public void HostJson_UsesExpectedQueueRetryDelayAndMaximumDequeueCount()
+    {
+        var functionProjectDirectory = AzuriteTestSupport.FindFunctionProjectDirectory();
+        var hostJsonPath = Path.Combine(functionProjectDirectory, "host.json");
+        using var document = JsonDocument.Parse(File.ReadAllText(hostJsonPath));
+        var queues = document.RootElement.GetProperty("extensions").GetProperty("queues");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(queues.GetProperty("visibilityTimeout").GetString(), Is.EqualTo("00:01:00"));
+            Assert.That(queues.GetProperty("maxDequeueCount").GetInt32(), Is.EqualTo(5));
+        });
+    }
+    [Test]
+    public void QueueRetryDelay_ExceedsProcessingLease()
     {
         Assert.Multiple(() =>
         {
-            Assert.That(ReportJobQueueTriggerFunction.QueueVisibilityTimeout, Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(ReportJobQueueTriggerFunction.QueueRetryDelay, Is.EqualTo(TimeSpan.FromSeconds(60)));
             Assert.That(ReportJobQueueTriggerFunction.ProcessingLeaseDuration, Is.EqualTo(TimeSpan.FromSeconds(45)));
-            Assert.That(ReportJobQueueTriggerFunction.ProcessingLeaseDuration, Is.GreaterThan(ReportJobQueueTriggerFunction.QueueVisibilityTimeout));
+            Assert.That(ReportJobQueueTriggerFunction.QueueRetryDelay, Is.GreaterThan(ReportJobQueueTriggerFunction.ProcessingLeaseDuration));
         });
     }
 

@@ -143,6 +143,156 @@ public sealed class ReportStatusRepositoryIntegrationTests
         await repository.MarkCompletedAsync(id, "lease-2", reference, now.AddSeconds(4));
     }
 
+    [Test]
+    public async Task Repository_PoisonTransitionPreservesActiveLeaseAndFailsExpiredProcessing()
+    {
+        var activeId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        await repository.CreatePendingAsync(new ReportStatusRecord
+        {
+            Id = activeId,
+            ReportType = "Sales",
+            Status = ReportStatus.Pending,
+            CreatedAt = now,
+            LastUpdatedAt = now
+        });
+
+        await repository.TryClaimProcessingAsync(activeId, "active-lease", now, TimeSpan.FromMinutes(1));
+        var active = await repository.TryMarkPoisonFailedAsync(activeId, "ProcessingFailed", "retry exhausted", now.AddSeconds(1));
+        var activeRecord = await repository.GetAsync(activeId);
+
+        var expiredId = Guid.NewGuid();
+        await repository.CreatePendingAsync(new ReportStatusRecord
+        {
+            Id = expiredId,
+            ReportType = "Sales",
+            Status = ReportStatus.Pending,
+            CreatedAt = now,
+            LastUpdatedAt = now
+        });
+        await repository.TryClaimProcessingAsync(expiredId, "expired-lease", now, TimeSpan.FromSeconds(1));
+        var expired = await repository.TryMarkPoisonFailedAsync(expiredId, "ProcessingFailed", "retry exhausted", now.AddSeconds(2));
+        var expiredRecord = await repository.GetAsync(expiredId);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(active.Outcome, Is.EqualTo(ReportPoisonTransitionOutcome.ActiveLease));
+            Assert.That(activeRecord!.Status, Is.EqualTo(ReportStatus.Processing));
+            Assert.That(activeRecord.ProcessingLeaseId, Is.EqualTo("active-lease"));
+            Assert.That(expired.Outcome, Is.EqualTo(ReportPoisonTransitionOutcome.MarkedFailed));
+            Assert.That(expiredRecord!.Status, Is.EqualTo(ReportStatus.Failed));
+            Assert.That(expiredRecord.ProcessingLeaseId, Is.Null);
+            Assert.That(expiredRecord.ProcessingLeaseExpiresAt, Is.Null);
+        });
+    }
+
+    [Test]
+    public async Task Repository_PoisonTransitionMarksPendingAndPreservesTerminalRecords()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var pendingId = Guid.NewGuid();
+        await repository.CreatePendingAsync(new ReportStatusRecord
+        {
+            Id = pendingId,
+            ReportType = "Sales",
+            Status = ReportStatus.Pending,
+            CreatedAt = now,
+            LastUpdatedAt = now
+        });
+
+        var pending = await repository.TryMarkPoisonFailedAsync(pendingId, "ProcessingFailed", "retry exhausted", now);
+
+        var completedId = Guid.NewGuid();
+        await repository.CreatePendingAsync(new ReportStatusRecord
+        {
+            Id = completedId,
+            ReportType = "Sales",
+            Status = ReportStatus.Completed,
+            CreatedAt = now,
+            CompletedAt = now,
+            LastUpdatedAt = now
+        });
+        var completed = await repository.TryMarkPoisonFailedAsync(completedId, "ReplacementFailure", "must preserve", now.AddSeconds(1));
+
+        var failedId = Guid.NewGuid();
+        await repository.CreatePendingAsync(new ReportStatusRecord
+        {
+            Id = failedId,
+            ReportType = "Sales",
+            Status = ReportStatus.Failed,
+            FailureCode = "OriginalFailure",
+            FailureMessage = "original details",
+            CreatedAt = now,
+            LastUpdatedAt = now
+        });
+        var failed = await repository.TryMarkPoisonFailedAsync(failedId, "ReplacementFailure", "must preserve", now.AddSeconds(1));
+
+        var submissionFailedId = Guid.NewGuid();
+        await repository.CreatePendingAsync(new ReportStatusRecord
+        {
+            Id = submissionFailedId,
+            ReportType = "Sales",
+            Status = ReportStatus.SubmissionFailed,
+            FailureCode = "QueueSubmissionFailed",
+            CreatedAt = now,
+            LastUpdatedAt = now
+        });
+        var submissionFailed = await repository.TryMarkPoisonFailedAsync(submissionFailedId, "ReplacementFailure", "must preserve", now.AddSeconds(1));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(pending.Outcome, Is.EqualTo(ReportPoisonTransitionOutcome.MarkedFailed));
+            Assert.That(completed.Outcome, Is.EqualTo(ReportPoisonTransitionOutcome.AlreadyCompleted));
+            Assert.That(failed.Outcome, Is.EqualTo(ReportPoisonTransitionOutcome.AlreadyFailed));
+            Assert.That(submissionFailed.Outcome, Is.EqualTo(ReportPoisonTransitionOutcome.SubmissionFailed));
+        });
+
+        Assert.That((await repository.GetAsync(pendingId))!.Status, Is.EqualTo(ReportStatus.Failed));
+        Assert.That((await repository.GetAsync(failedId))!.FailureCode, Is.EqualTo("OriginalFailure"));
+    }
+
+    [Test]
+    public async Task Repository_ConcurrentPoisonAndCompletionPreserveCompletedTerminalState()
+    {
+        var id = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        await repository.CreatePendingAsync(new ReportStatusRecord
+        {
+            Id = id,
+            ReportType = "Sales",
+            Status = ReportStatus.Pending,
+            CreatedAt = now,
+            LastUpdatedAt = now
+        });
+        await repository.TryClaimProcessingAsync(id, "lease-1", now, TimeSpan.FromMinutes(1));
+
+        var reference = new ReportStorageReference(
+            "reports",
+            $"reports/{id:N}.csv",
+            new Uri($"http://127.0.0.1/reports/{id:N}.csv"),
+            "text/csv",
+            1);
+        var completionTask = repository.MarkCompletedAsync(id, "lease-1", reference, now.AddSeconds(1));
+        var poisonTask = repository.TryMarkPoisonFailedAsync(id, "ProcessingFailed", "retry exhausted", now.AddSeconds(1));
+        await Task.WhenAll(completionTask, poisonTask);
+
+        var poison = await poisonTask;
+        var final = await repository.GetAsync(id);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(poison.Outcome, Is.EqualTo(ReportPoisonTransitionOutcome.ActiveLease).Or.EqualTo(ReportPoisonTransitionOutcome.AlreadyCompleted));
+            Assert.That(final!.Status, Is.EqualTo(ReportStatus.Completed));
+            Assert.That(final.FailureCode, Is.Null);
+        });
+    }
+    [Test]
+    public async Task Repository_PoisonTransitionForMissingRecordDoesNotCreateRecord()
+    {
+        var result = await repository.TryMarkPoisonFailedAsync(Guid.NewGuid(), "ProcessingFailed", "retry exhausted", DateTimeOffset.UtcNow);
+
+        Assert.That(result.Outcome, Is.EqualTo(ReportPoisonTransitionOutcome.Missing));
+    }
     [TearDown]
     public async Task CleanupAsync()
     {

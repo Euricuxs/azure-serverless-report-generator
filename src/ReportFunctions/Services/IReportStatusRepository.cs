@@ -32,6 +32,13 @@ public interface IReportStatusRepository
         DateTimeOffset completedAt,
         CancellationToken cancellationToken = default);
 
+    Task<ReportPoisonTransitionResult> TryMarkPoisonFailedAsync(
+        Guid reportId,
+        string failureCode,
+        string? failureMessage,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default);
+
     Task MarkFailedAsync(
         Guid reportId,
         string failureCode,

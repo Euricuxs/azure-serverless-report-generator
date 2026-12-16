@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Net;
 using System.Net.Sockets;
@@ -67,6 +68,7 @@ public sealed class ReportJobQueueTriggerIntegrationTests
             });
 
             var producer = new AzureQueueReportJobQueue(AzuriteTestSupport.ConnectionString);
+            var processingStopwatch = Stopwatch.StartNew();
             await producer.EnqueueAsync(reportJob);
 
             await AzuriteTestSupport.WaitUntilAsync(
@@ -89,9 +91,12 @@ public sealed class ReportJobQueueTriggerIntegrationTests
             var download = await blob.DownloadContentAsync();
 
             var finalStatus = await statusRepository.GetAsync(reportJob.Id);
+            processingStopwatch.Stop();
+            TestContext.Progress.WriteLine($"Local Azurite report processing duration for {reportJob.Id}: {processingStopwatch.Elapsed}.");
 
             Assert.Multiple(() =>
             {
+                Assert.That(processingStopwatch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(30)));
                 Assert.That(finalStatus!.Status, Is.EqualTo(ReportStatus.Completed));
                 Assert.That(host.Output, Does.Contain("ProcessReportJob"));
                 Assert.That(host.Output, Does.Contain("Succeeded"));
@@ -123,6 +128,127 @@ public sealed class ReportJobQueueTriggerIntegrationTests
     }
 
     [Test]
+    public async Task FunctionsHost_ActiveLeasePoisonMessageIsAcknowledgedAndMainMessageRecovers()
+    {
+        var port = GetAvailablePort();
+        var containerName = $"phase27-active-poison-{Guid.NewGuid():N}";
+        await using var host = await FunctionsHostProcess.StartAsync(port, containerName);
+        var reportJob = new ReportJob
+        {
+            Id = Guid.NewGuid(),
+            ReportType = "Sales",
+            Status = ReportJobStatus.Pending,
+            CreatedAt = DateTimeOffset.UtcNow,
+            CompletedAt = null
+        };
+        var statusRepository = new AzureTableReportStatusRepository(
+            AzuriteTestSupport.CreateTableClient(host.StatusTableName),
+            Microsoft.Extensions.Options.Options.Create(new ReportFunctions.Configuration.ReportStatusStorageOptions
+            {
+                ConnectionString = AzuriteTestSupport.ConnectionString,
+                TableName = host.StatusTableName
+            }));
+
+        await statusRepository.CreatePendingAsync(new ReportStatusRecord
+        {
+            Id = reportJob.Id,
+            ReportType = reportJob.ReportType,
+            Status = ReportStatus.Pending,
+            CreatedAt = reportJob.CreatedAt,
+            LastUpdatedAt = reportJob.CreatedAt
+        });
+        await statusRepository.TryClaimProcessingAsync(reportJob.Id, "test-active-lease", DateTimeOffset.UtcNow, TimeSpan.FromSeconds(45));
+
+        var producer = new AzureQueueReportJobQueue(AzuriteTestSupport.ConnectionString);
+        await producer.EnqueueAsync(reportJob);
+        var poisonQueue = AzuriteTestSupport.CreateQueueClient($"{AzureQueueReportJobQueue.QueueName}-poison", QueueMessageEncoding.Base64);
+        await poisonQueue.CreateIfNotExistsAsync();
+        await poisonQueue.SendMessageAsync(ReportJobJsonSerializer.Serialize(reportJob));
+
+        await AzuriteTestSupport.WaitUntilAsync(
+            () => Task.FromResult(host.Output.Contains("active newer processing lease", StringComparison.Ordinal)),
+            TimeSpan.FromSeconds(30),
+            TimeSpan.FromMilliseconds(250),
+            "the poison trigger to acknowledge the active-lease message");
+
+        await AzuriteTestSupport.WaitUntilAsync(
+            async () => (await statusRepository.GetAsync(reportJob.Id))?.Status == ReportStatus.Completed,
+            TimeSpan.FromMinutes(2),
+            TimeSpan.FromMilliseconds(500),
+            $"the main queue message for {reportJob.Id} to recover after lease expiry");
+
+        var final = await statusRepository.GetAsync(reportJob.Id);
+        Assert.That(final!.Status, Is.EqualTo(ReportStatus.Completed));
+        Assert.That(final.FailureCode, Is.Null);
+        await AzuriteTestSupport.TryDeleteBlobContainerAsync(containerName);
+    }
+    [Test]
+    public async Task FunctionsHost_DuplicateMessagesForSameReportDoNotCreateConflictingStatus()
+    {
+        var port = GetAvailablePort();
+        var containerName = $"phase27-duplicate-{Guid.NewGuid():N}";
+        await using var host = await FunctionsHostProcess.StartAsync(port, containerName);
+        Exception? testException = null;
+
+        var reportJob = new ReportJob
+        {
+            Id = Guid.NewGuid(),
+            ReportType = "Sales",
+            Status = ReportJobStatus.Pending,
+            CreatedAt = DateTimeOffset.UtcNow,
+            CompletedAt = null
+        };
+
+        try
+        {
+            var statusRepository = new AzureTableReportStatusRepository(
+                AzuriteTestSupport.CreateTableClient(host.StatusTableName),
+                Microsoft.Extensions.Options.Options.Create(new ReportFunctions.Configuration.ReportStatusStorageOptions
+                {
+                    ConnectionString = AzuriteTestSupport.ConnectionString,
+                    TableName = host.StatusTableName
+                }));
+            await statusRepository.CreatePendingAsync(new ReportStatusRecord
+            {
+                Id = reportJob.Id,
+                ReportType = reportJob.ReportType,
+                Status = ReportStatus.Pending,
+                CreatedAt = reportJob.CreatedAt,
+                LastUpdatedAt = reportJob.CreatedAt
+            });
+
+            var producer = new AzureQueueReportJobQueue(AzuriteTestSupport.ConnectionString);
+            await producer.EnqueueAsync(reportJob);
+            await producer.EnqueueAsync(reportJob);
+
+            await AzuriteTestSupport.WaitUntilAsync(
+                async () => (await statusRepository.GetAsync(reportJob.Id))?.Status == ReportStatus.Completed,
+                TimeSpan.FromMinutes(2),
+                TimeSpan.FromMilliseconds(250),
+                $"duplicate report job {reportJob.Id} to complete");
+
+            var finalStatus = await statusRepository.GetAsync(reportJob.Id);
+            var blob = AzuriteTestSupport.CreateBlobContainerClient(containerName).GetBlobClient(ReportBlobName.For(reportJob));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(finalStatus!.Status, Is.EqualTo(ReportStatus.Completed));
+                Assert.That(finalStatus.ProcessingLeaseId, Is.Null);
+                Assert.That(finalStatus.BlobName, Is.EqualTo(ReportBlobName.For(reportJob)));
+            });
+            Assert.That((await blob.ExistsAsync()).Value, Is.True);
+        }
+        catch (Exception exception)
+        {
+            testException = exception;
+            throw;
+        }
+        finally
+        {
+            await AssertCleanupAsync(containerName, testException);
+        }
+    }
+    [Test]
     public async Task FunctionsHost_RetriesInvalidMessagesAndMovesThemToPoisonQueue()
     {
         var port = GetAvailablePort();
@@ -152,7 +278,7 @@ public sealed class ReportJobQueueTriggerIntegrationTests
                 host.Output.Contains("failed validation", StringComparison.Ordinal) &&
                 host.Output.Contains("could not be associated with a report ID", StringComparison.Ordinal) &&
                 host.Output.Contains("contained no usable report ID", StringComparison.Ordinal)),
-            TimeSpan.FromMinutes(3),
+            TimeSpan.FromMinutes(6),
             TimeSpan.FromSeconds(1),
             "the invalid messages to reach the main and poison queue triggers");
 

@@ -13,6 +13,7 @@ public sealed class AzureTableReportStatusRepository : IReportStatusRepository
     private const int MaxFailureMessageLength = 200;
 
     private readonly TableClient tableClient;
+    private const int MaxPoisonTransitionAttempts = 3;
 
     public AzureTableReportStatusRepository(
         TableClient tableClient,
@@ -211,6 +212,64 @@ public sealed class AzureTableReportStatusRepository : IReportStatusRepository
         await ReplaceAsync(record, cancellationToken);
     }
 
+    public async Task<ReportPoisonTransitionResult> TryMarkPoisonFailedAsync(
+        Guid reportId,
+        string failureCode,
+        string? failureMessage,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default)
+    {
+        if (reportId == Guid.Empty)
+        {
+            return new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.Missing);
+        }
+
+        for (var attempt = 0; attempt < MaxPoisonTransitionAttempts; attempt++)
+        {
+            var record = await GetAsync(reportId, cancellationToken);
+
+            if (record is null)
+            {
+                return new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.Missing);
+            }
+
+            switch (record.Status)
+            {
+                case ReportStatus.Completed:
+                    return new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.AlreadyCompleted);
+                case ReportStatus.Failed:
+                    return new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.AlreadyFailed);
+                case ReportStatus.SubmissionFailed:
+                    return new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.SubmissionFailed);
+                case ReportStatus.Processing when record.ProcessingLeaseExpiresAt > now:
+                    return new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.ActiveLease);
+            }
+
+            record.Status = ReportStatus.Failed;
+            record.FailureCode = Truncate(failureCode, 100);
+            record.FailureMessage = Truncate(string.IsNullOrWhiteSpace(failureMessage) ? DefaultFailureMessage : failureMessage, MaxFailureMessageLength);
+            record.ProcessingLeaseId = null;
+            record.ProcessingLeaseExpiresAt = null;
+            record.LastUpdatedAt = now;
+
+            try
+            {
+                await ReplaceAsync(record, cancellationToken);
+                return new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.MarkedFailed);
+            }
+            catch (ReportStatusConcurrencyException)
+            {
+                if (attempt < MaxPoisonTransitionAttempts - 1)
+                {
+                    // Re-read before making another decision. A newer worker may have
+                    // claimed the report or reached a terminal state.
+                    continue;
+                }
+            }
+        }
+
+        return new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.ConcurrencyConflict);
+    }
     public async Task MarkFailedAsync(
         Guid reportId,
         string failureCode,

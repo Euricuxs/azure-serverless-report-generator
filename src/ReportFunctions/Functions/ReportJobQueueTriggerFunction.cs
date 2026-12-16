@@ -8,7 +8,7 @@ namespace ReportFunctions.Functions;
 
 public sealed class ReportJobQueueTriggerFunction
 {
-    public static readonly TimeSpan QueueVisibilityTimeout = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan QueueRetryDelay = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan ProcessingLeaseDuration = TimeSpan.FromSeconds(45);
 
     private readonly IReportCsvGenerator reportCsvGenerator;
@@ -69,32 +69,81 @@ public sealed class ReportJobQueueTriggerFunction
         {
             case ReportStatusClaimOutcome.AlreadyCompleted:
             case ReportStatusClaimOutcome.AlreadyFailed:
+                logger.LogInformation("Report job {ReportJobId} is already terminal with claim outcome {ClaimOutcome}; skipping processing.", reportJob.Id, claim.Outcome);
                 return;
             case ReportStatusClaimOutcome.SubmissionFailed:
-                logger.LogWarning("Report job {ReportJobId} has a terminal SubmissionFailed status.", reportJob.Id);
+                logger.LogInformation("Report job {ReportJobId} has terminal SubmissionFailed status; skipping processing.", reportJob.Id);
                 return;
             case ReportStatusClaimOutcome.ActiveLease:
+                logger.LogWarning("Report job {ReportJobId} is already owned by an active processing lease; allowing the queue retry to remain retryable.", reportJob.Id);
                 throw new InvalidOperationException("The report job is currently being processed by another worker.");
             case ReportStatusClaimOutcome.Missing:
                 throw new InvalidDataException($"No report status record exists for report job {reportJob.Id}.");
             case ReportStatusClaimOutcome.ConcurrencyConflict:
+                logger.LogWarning("Report job {ReportJobId} processing claim conflicted with another worker.", reportJob.Id);
                 throw new InvalidOperationException("The report job processing claim conflicted with another worker.");
             case ReportStatusClaimOutcome.Claimed:
+                logger.LogInformation("Claimed report job {ReportJobId} for processing.", reportJob.Id);
+                break;
             case ReportStatusClaimOutcome.LeaseReclaimed:
+                logger.LogWarning("Reclaimed expired processing lease for report job {ReportJobId}.", reportJob.Id);
                 break;
             default:
                 throw new InvalidOperationException("The report job processing claim returned an unknown result.");
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        var generatedReport = await reportCsvGenerator.GenerateAsync(reportJob, cancellationToken);
+        GeneratedReport generatedReport;
+        try
+        {
+            generatedReport = await reportCsvGenerator.GenerateAsync(reportJob, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            logger.LogInformation("Report job {ReportJobId} was cancelled during CSV generation.", reportJob.Id);
+            throw;
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Report job {ReportJobId} failed during CSV generation.", reportJob.Id);
+            throw;
+        }
         logger.LogInformation("Generated report {ReportJobId} for report type {ReportType}: file {FileName}, content type {ContentType}, content length {ContentLength} bytes.", reportJob.Id, reportJob.ReportType, generatedReport.FileName, generatedReport.ContentType, generatedReport.Content.Length);
 
         cancellationToken.ThrowIfCancellationRequested();
-        var storageReference = await reportStorage.StoreAsync(reportJob, generatedReport, cancellationToken);
+        ReportStorageReference storageReference;
+        try
+        {
+            storageReference = await reportStorage.StoreAsync(reportJob, generatedReport, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            logger.LogInformation("Report job {ReportJobId} was cancelled during Blob storage.", reportJob.Id);
+            throw;
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Report job {ReportJobId} failed during Blob storage.", reportJob.Id);
+            throw;
+        }
         logger.LogInformation("Stored report {ReportJobId} for report type {ReportType}: container {ContainerName}, blob {BlobName}, content type {ContentType}, content length {ContentLength} bytes.", reportJob.Id, reportJob.ReportType, storageReference.ContainerName, storageReference.BlobName, storageReference.ContentType, storageReference.ContentLength);
 
         cancellationToken.ThrowIfCancellationRequested();
-        await reportStatusRepository.MarkCompletedAsync(reportJob.Id, leaseId, storageReference, DateTimeOffset.UtcNow, cancellationToken);
+        try
+        {
+            await reportStatusRepository.MarkCompletedAsync(reportJob.Id, leaseId, storageReference, DateTimeOffset.UtcNow, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            logger.LogInformation("Report job {ReportJobId} was cancelled during completion persistence.", reportJob.Id);
+            throw;
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Report job {ReportJobId} failed during completion persistence after Blob storage succeeded.", reportJob.Id);
+            throw;
+        }
+
+        logger.LogInformation("Report job {ReportJobId} completed successfully.", reportJob.Id);
     }
 }

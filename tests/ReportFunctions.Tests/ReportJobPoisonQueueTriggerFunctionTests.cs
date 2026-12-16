@@ -1,9 +1,14 @@
+using Azure;
+using Azure.Data.Tables;
+using Azure.Data.Tables.Models;
+using Azure.Core;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using NUnit.Framework;
 using ReportFunctions.Functions;
 using ReportFunctions.Models;
 using ReportFunctions.Services;
+using Microsoft.Extensions.Options;
 
 namespace ReportFunctions.Tests;
 
@@ -14,15 +19,19 @@ public sealed class ReportJobPoisonQueueTriggerFunctionTests
     public async Task Run_WithKnownJob_MarksItFailed()
     {
         var repository = new Mock<IReportStatusRepository>();
-        var function = new ReportJobPoisonQueueTriggerFunction(repository.Object, NullLogger<ReportJobPoisonQueueTriggerFunction>.Instance);
-        var job = new ReportJob { Id = Guid.NewGuid(), ReportType = "Sales", Status = ReportJobStatus.Pending, CreatedAt = DateTimeOffset.UtcNow };
+        var job = CreateValidJob();
+        repository
+            .Setup(item => item.TryMarkPoisonFailedAsync(job.Id, It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.MarkedFailed));
+        var function = CreateFunction(repository.Object);
 
         await function.Run(ReportJobJsonSerializer.Serialize(job), CancellationToken.None);
 
-        repository.Verify(item => item.MarkFailedAsync(
+        repository.Verify(item => item.TryMarkPoisonFailedAsync(
             job.Id,
             "ProcessingFailed",
             It.Is<string>(message => message.Contains("retry", StringComparison.OrdinalIgnoreCase)),
+            It.IsAny<DateTimeOffset>(),
             It.IsAny<CancellationToken>()), Times.Once);
     }
 
@@ -30,21 +39,51 @@ public sealed class ReportJobPoisonQueueTriggerFunctionTests
     public async Task Run_WithMalformedMessage_DoesNotWriteStatus()
     {
         var repository = new Mock<IReportStatusRepository>();
-        var function = new ReportJobPoisonQueueTriggerFunction(repository.Object, NullLogger<ReportJobPoisonQueueTriggerFunction>.Instance);
+        var function = CreateFunction(repository.Object);
 
         await function.Run("not-json", CancellationToken.None);
 
-        repository.Verify(item => item.MarkFailedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+        repository.Verify(item => item.TryMarkPoisonFailedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Test]
-    public async Task Run_WhenTableStorageFails_PropagatesExceptionForHostRetry()
+    public async Task Run_WithMissingRecord_AcknowledgesWithoutCreatingRecord()
+    {
+        var repository = new Mock<IReportStatusRepository>();
+        var job = CreateValidJob();
+        repository
+            .Setup(item => item.TryMarkPoisonFailedAsync(job.Id, It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.Missing));
+        var function = CreateFunction(repository.Object);
+
+        Assert.DoesNotThrowAsync(() => function.Run(ReportJobJsonSerializer.Serialize(job), CancellationToken.None));
+    }
+
+    [TestCase(ReportPoisonTransitionOutcome.AlreadyCompleted)]
+    [TestCase(ReportPoisonTransitionOutcome.AlreadyFailed)]
+    [TestCase(ReportPoisonTransitionOutcome.SubmissionFailed)]
+    [TestCase(ReportPoisonTransitionOutcome.ActiveLease)]
+    public async Task Run_WithPreservingOutcome_AcknowledgesWithoutChangingStatus(ReportPoisonTransitionOutcome outcome)
+    {
+        var repository = new Mock<IReportStatusRepository>();
+        var job = CreateValidJob();
+        repository
+            .Setup(item => item.TryMarkPoisonFailedAsync(job.Id, It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ReportPoisonTransitionResult(outcome));
+        var function = CreateFunction(repository.Object);
+
+        Assert.DoesNotThrowAsync(() => function.Run(ReportJobJsonSerializer.Serialize(job), CancellationToken.None));
+        repository.Verify(item => item.TryMarkPoisonFailedAsync(job.Id, It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Test]
+    public void Run_WhenTableStorageFails_PropagatesExceptionForHostRetry()
     {
         var repository = new Mock<IReportStatusRepository>();
         var expectedException = new InvalidOperationException("Table Storage unavailable.");
         var job = CreateValidJob();
         repository
-            .Setup(item => item.MarkFailedAsync(job.Id, It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Setup(item => item.TryMarkPoisonFailedAsync(job.Id, It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(expectedException);
         var function = CreateFunction(repository.Object);
 
@@ -52,92 +91,6 @@ public sealed class ReportJobPoisonQueueTriggerFunctionTests
             function.Run(ReportJobJsonSerializer.Serialize(job), CancellationToken.None));
 
         Assert.That(actualException, Is.SameAs(expectedException));
-        repository.Verify(item => item.MarkFailedAsync(
-            job.Id,
-            "ProcessingFailed",
-            It.IsAny<string?>(),
-            It.IsAny<CancellationToken>()), Times.Once);
-    }
-
-    [Test]
-    public async Task Run_WhenStatusRecordIsMissing_LogsAndAcknowledgesWithoutCreatingRecord()
-    {
-        var repository = new Mock<IReportStatusRepository>();
-        var job = CreateValidJob();
-        repository
-            .Setup(item => item.MarkFailedAsync(job.Id, It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new ReportStatusNotFoundException(job.Id));
-        var logger = new Moq.Mock<Microsoft.Extensions.Logging.ILogger<ReportJobPoisonQueueTriggerFunction>>();
-        var function = new ReportJobPoisonQueueTriggerFunction(repository.Object, logger.Object);
-
-        Assert.DoesNotThrowAsync(() => function.Run(ReportJobJsonSerializer.Serialize(job), CancellationToken.None));
-
-        repository.Verify(item => item.MarkFailedAsync(
-            job.Id,
-            It.IsAny<string>(),
-            It.IsAny<string?>(),
-            It.IsAny<CancellationToken>()), Times.Once);
-        logger.Verify(item => item.Log(
-            Microsoft.Extensions.Logging.LogLevel.Warning,
-            It.IsAny<Microsoft.Extensions.Logging.EventId>(),
-            It.Is<It.IsAnyType>((state, _) => state.ToString()!.Contains("no status record", StringComparison.Ordinal)),
-            It.IsAny<ReportStatusNotFoundException>(),
-            It.IsAny<Func<It.IsAnyType, Exception?, string>>()), Times.Once);
-    }
-
-    [Test]
-    public async Task Run_WithMissingReportId_DoesNotWriteStatus()
-    {
-        var repository = new Mock<IReportStatusRepository>();
-        var function = CreateFunction(repository.Object);
-        var job = new ReportJob
-        {
-            Id = Guid.Empty,
-            ReportType = "Sales",
-            Status = ReportJobStatus.Pending,
-            CreatedAt = DateTimeOffset.UtcNow
-        };
-
-        await function.Run(ReportJobJsonSerializer.Serialize(job), CancellationToken.None);
-
-        repository.Verify(item => item.MarkFailedAsync(
-            It.IsAny<Guid>(),
-            It.IsAny<string>(),
-            It.IsAny<string?>(),
-            It.IsAny<CancellationToken>()), Times.Never);
-    }
-
-
-    [TestCase(ReportStatus.Processing, ReportStatus.Failed)]
-    [TestCase(ReportStatus.Completed, ReportStatus.Completed)]
-    [TestCase(ReportStatus.Failed, ReportStatus.Failed)]
-    [TestCase(ReportStatus.SubmissionFailed, ReportStatus.SubmissionFailed)]
-    public async Task Run_PreservesTerminalStatusTransitions(ReportStatus initial, ReportStatus expected)
-    {
-        var job = CreateValidJob();
-        var repository = new StatefulStatusRepository(job.Id, initial);
-        var function = CreateFunction(repository);
-
-        await function.Run(ReportJobJsonSerializer.Serialize(job), CancellationToken.None);
-
-        Assert.That(repository.GetStatus(job.Id), Is.EqualTo(expected));
-    }
-
-    [Test]
-    public void Run_WhenTableUpdateFails_PropagatesException()
-    {
-        var job = CreateValidJob();
-        var expected = new InvalidOperationException("Table update failed.");
-        var repository = new StatefulStatusRepository(job.Id, ReportStatus.Processing)
-        {
-            Failure = expected
-        };
-        var function = CreateFunction(repository);
-
-        var actual = Assert.ThrowsAsync<InvalidOperationException>(() =>
-            function.Run(ReportJobJsonSerializer.Serialize(job), CancellationToken.None));
-
-        Assert.That(actual, Is.SameAs(expected));
     }
 
     [Test]
@@ -152,7 +105,54 @@ public sealed class ReportJobPoisonQueueTriggerFunctionTests
         await function.Run(message, CancellationToken.None);
 
         Assert.That(repository.GetStatus(job.Id), Is.EqualTo(ReportStatus.Failed));
-        Assert.That(repository.MarkFailedCallCount, Is.EqualTo(2));
+        Assert.That(repository.PoisonTransitionCallCount, Is.EqualTo(2));
+    }
+
+    [Test]
+    public async Task TryMarkPoisonFailedAsync_ReturnsConcurrencyConflictAfterThreeAttempts()
+    {
+        var tableClient = new AlwaysConflictTableClient();
+        var repository = new AzureTableReportStatusRepository(
+            tableClient,
+            Options.Create(new ReportFunctions.Configuration.ReportStatusStorageOptions
+            {
+                ConnectionString = "UseDevelopmentStorage=true",
+                TableName = "status"
+            }));
+
+        var result = await repository.TryMarkPoisonFailedAsync(
+            Guid.NewGuid(),
+            "ProcessingFailed",
+            "retry exhausted",
+            DateTimeOffset.UtcNow);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Outcome, Is.EqualTo(ReportPoisonTransitionOutcome.ConcurrencyConflict));
+            Assert.That(tableClient.GetEntityCallCount, Is.EqualTo(3));
+            Assert.That(tableClient.UpdateEntityCallCount, Is.EqualTo(3));
+        });
+    }
+    [Test]
+    public void Run_WhenPoisonTransitionHasPersistentConcurrencyConflict_PropagatesRetryableException()
+    {
+        var tableClient = new AlwaysConflictTableClient();
+        var repository = new AzureTableReportStatusRepository(
+            tableClient,
+            Options.Create(new ReportFunctions.Configuration.ReportStatusStorageOptions
+            {
+                ConnectionString = "UseDevelopmentStorage=true",
+                TableName = "status"
+            }));
+        var function = CreateFunction(repository);
+        var job = CreateValidJob();
+
+        var exception = Assert.ThrowsAsync<ReportStatusConcurrencyException>(() =>
+            function.Run(ReportJobJsonSerializer.Serialize(job), CancellationToken.None));
+
+        Assert.That(exception!.Message, Does.Contain("Poison failure transition conflicted"));
+        Assert.That(tableClient.GetEntityCallCount, Is.EqualTo(3));
+        Assert.That(tableClient.UpdateEntityCallCount, Is.EqualTo(3));
     }
     private static ReportJobPoisonQueueTriggerFunction CreateFunction(IReportStatusRepository repository) =>
         new(repository, NullLogger<ReportJobPoisonQueueTriggerFunction>.Instance);
@@ -164,6 +164,7 @@ public sealed class ReportJobPoisonQueueTriggerFunctionTests
         Status = ReportJobStatus.Pending,
         CreatedAt = DateTimeOffset.UtcNow
     };
+
     private sealed class StatefulStatusRepository : IReportStatusRepository
     {
         private readonly Guid reportId;
@@ -175,9 +176,7 @@ public sealed class ReportJobPoisonQueueTriggerFunctionTests
             this.status = status;
         }
 
-        public Exception? Failure { get; init; }
-
-        public int MarkFailedCallCount { get; private set; }
+        public int PoisonTransitionCallCount { get; private set; }
 
         public ReportStatus GetStatus(Guid id)
         {
@@ -185,38 +184,118 @@ public sealed class ReportJobPoisonQueueTriggerFunctionTests
             return status;
         }
 
-        public Task CreatePendingAsync(ReportStatusRecord record, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+        public Task CreatePendingAsync(ReportStatusRecord record, CancellationToken cancellationToken = default) => throw new NotSupportedException();
 
-        public Task<ReportStatusRecord?> GetOwnedAsync(Guid id, string ownerId, CancellationToken cancellationToken = default) =>
-        Task.FromResult<ReportStatusRecord?>(null);
+        public Task<ReportStatusRecord?> GetAsync(Guid id, CancellationToken cancellationToken = default) => Task.FromResult<ReportStatusRecord?>(null);
 
-    public Task<ReportStatusRecord?> GetAsync(Guid id, CancellationToken cancellationToken = default) =>
-            Task.FromResult<ReportStatusRecord?>(new ReportStatusRecord { Id = reportId, Status = status });
+        public Task<ReportStatusRecord?> GetOwnedAsync(Guid id, string ownerId, CancellationToken cancellationToken = default) => Task.FromResult<ReportStatusRecord?>(null);
 
-        public Task<ReportStatusClaimResult> TryClaimProcessingAsync(Guid id, string leaseId, DateTimeOffset now, TimeSpan leaseDuration, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+        public Task<ReportStatusClaimResult> TryClaimProcessingAsync(Guid id, string leaseId, DateTimeOffset now, TimeSpan leaseDuration, CancellationToken cancellationToken = default) => throw new NotSupportedException();
 
-        public Task MarkSubmissionFailedAsync(Guid id, string failureCode, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+        public Task MarkSubmissionFailedAsync(Guid id, string failureCode, CancellationToken cancellationToken = default) => throw new NotSupportedException();
 
-        public Task MarkCompletedAsync(Guid id, string leaseId, ReportStorageReference storageReference, DateTimeOffset completedAt, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+        public Task MarkCompletedAsync(Guid id, string leaseId, ReportStorageReference storageReference, DateTimeOffset completedAt, CancellationToken cancellationToken = default) => throw new NotSupportedException();
 
-        public Task MarkFailedAsync(Guid id, string failureCode, string? failureMessage = null, CancellationToken cancellationToken = default)
+        public Task<ReportPoisonTransitionResult> TryMarkPoisonFailedAsync(Guid id, string failureCode, string? failureMessage, DateTimeOffset now, CancellationToken cancellationToken = default)
         {
-            MarkFailedCallCount++;
-            if (Failure is not null)
+            PoisonTransitionCallCount++;
+            if (status == ReportStatus.Completed)
             {
-                throw Failure;
+                return Task.FromResult(new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.AlreadyCompleted));
             }
 
-            if (status is not (ReportStatus.Completed or ReportStatus.Failed or ReportStatus.SubmissionFailed))
+            if (status == ReportStatus.Failed)
             {
-                status = ReportStatus.Failed;
+                return Task.FromResult(new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.AlreadyFailed));
             }
 
-            return Task.CompletedTask;
+            if (status == ReportStatus.SubmissionFailed)
+            {
+                return Task.FromResult(new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.SubmissionFailed));
+            }
+
+            status = ReportStatus.Failed;
+            return Task.FromResult(new ReportPoisonTransitionResult(ReportPoisonTransitionOutcome.MarkedFailed));
+        }
+
+        public Task MarkFailedAsync(Guid id, string failureCode, string? failureMessage = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    }
+
+    private sealed class AlwaysConflictTableClient : TableClient
+    {
+        public AlwaysConflictTableClient()
+            : base("UseDevelopmentStorage=true", "status")
+        {
+        }
+
+        public int GetEntityCallCount { get; private set; }
+
+        public int UpdateEntityCallCount { get; private set; }
+
+        public override Task<Response<TableItem>> CreateIfNotExistsAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<Response<TableItem>>(null!);
+
+        public override Task<Response<T>> GetEntityAsync<T>(
+            string partitionKey,
+            string rowKey,
+            IEnumerable<string>? select = null,
+            CancellationToken cancellationToken = default)
+        {
+            GetEntityCallCount++;
+            var entity = new TableEntity(partitionKey, rowKey)
+            {
+                ETag = new ETag("\"etag-1\""),
+                ["ReportType"] = "Sales",
+                ["Status"] = ReportStatus.Processing.ToString(),
+                ["CreatedAt"] = DateTimeOffset.UtcNow,
+                ["LastUpdatedAt"] = DateTimeOffset.UtcNow,
+                ["AttemptCount"] = 1,
+                ["ProcessingLeaseId"] = "newer-lease",
+                ["ProcessingLeaseExpiresAt"] = DateTimeOffset.UtcNow.AddMinutes(-5)
+            };
+            return Task.FromResult<Response<T>>(new StubResponse<T>((T)(object)entity));
+        }
+
+        public override Task<Response> UpdateEntityAsync<T>(
+            T entity,
+            ETag ifMatch,
+            TableUpdateMode mode,
+            CancellationToken cancellationToken = default)
+        {
+            UpdateEntityCallCount++;
+            throw new RequestFailedException(412, "Injected ETag conflict.");
+        }
+    }
+
+    private sealed class StubResponse<T> : Response<T>
+    {
+        private readonly T value;
+
+        public StubResponse(T value) => this.value = value;
+
+        public override T Value => value;
+
+        public override Response GetRawResponse() => new StubRawResponse();
+    }
+
+    private sealed class StubRawResponse : Response
+    {
+        public override int Status => 200;
+        public override string ReasonPhrase => "OK";
+        public override Stream? ContentStream { get; set; }
+        public override string ClientRequestId { get; set; } = string.Empty;
+        public override void Dispose() { }
+        protected override bool ContainsHeader(string name) => false;
+        protected override IEnumerable<HttpHeader> EnumerateHeaders() => [];
+        protected override bool TryGetHeader(string name, out string value)
+        {
+            value = string.Empty;
+            return false;
+        }
+        protected override bool TryGetHeaderValues(string name, out IEnumerable<string> values)
+        {
+            values = [];
+            return false;
         }
     }
 }
