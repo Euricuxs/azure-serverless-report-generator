@@ -31,6 +31,11 @@ public static partial class ReportLog
         public static readonly EventId AuthenticationValidationFailed = new(2820, nameof(AuthenticationValidationFailed));
         public static readonly EventId ReportStatusClaimFailed = new(2821, nameof(ReportStatusClaimFailed));
         public static readonly EventId ReportSubmissionStatusPersistenceFailed = new(2822, nameof(ReportSubmissionStatusPersistenceFailed));
+        public static readonly EventId ReconciliationStarted = new(2830, nameof(ReconciliationStarted));
+        public static readonly EventId ReconciliationCompleted = new(2831, nameof(ReconciliationCompleted));
+        public static readonly EventId ReconciliationFindingDetected = new(2832, nameof(ReconciliationFindingDetected));
+        public static readonly EventId ReconciliationInspectionFailed = new(2833, nameof(ReconciliationInspectionFailed));
+        public static readonly EventId ReconciliationCancelled = new(2834, nameof(ReconciliationCancelled));
     }
 
     public static IDisposable? BeginReportScope(
@@ -122,12 +127,3 @@ public static partial class ReportLog
         int? attemptCount,
         long processingDurationMs);
 }
-
-
-
-
-
-
-
-
-

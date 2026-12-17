@@ -313,3 +313,53 @@ The application uses the standard .NET `ILogger<T>` infrastructure with a centra
 Application-generated failure logs use allowlisted metadata such as exception type, Azure status code, sanitized error code, failure category, storage operation, and queue stage. They do not log exception messages, `Exception.ToString()`, inner exception messages, raw responses, request URIs or headers, connection strings, tokens, SAS values, report contents, queue messages, or stack traces as structured properties. Queue-trigger exceptions are still rethrown unchanged so the Functions Host can apply its existing retry and poison-queue behavior. Functions Host diagnostics remain outside complete application control.
 
 Expected client-side HTTP rejections are not logged at Warning or Error by default. Missing completed Blobs are Warning-level consistency failures; storage dependency failures are Error-level. Authentication diagnostics remain Debug-level and do not include tokens, claims, headers, or owner identities. Phase 2.8 does not add cloud monitoring, deployment, new packages, new correlation IDs, or queue-contract changes.
+
+## Phase 2.9: Reconciliation and recovery
+
+Phase 2.9 adds a local-only, manually invoked, detection-only reconciliation tool. It scans the configured report status Table partition and report Blob container, compares the independently observed state, and prints a sanitized report. It does not repair inconsistencies.
+
+Start Azurite before running the tool:
+
+```powershell
+docker compose -f infrastructure/docker-compose.yml up -d
+dotnet run --project .\src\ReportReconciliationTool --
+```
+
+The tool reads environment variables using the existing configuration names. It also reads the ignored `src/ReportFunctions/local.settings.json` `Values` object when present, without modifying or printing its values. Environment variables take precedence. The dedicated settings are:
+
+```text
+ReportStorage__ConnectionString=UseDevelopmentStorage=true
+ReportStorage__ContainerName=reports
+ReportStatusStorage__ConnectionString=UseDevelopmentStorage=true
+ReportStatusStorage__TableName=reportstatuses
+Reconciliation__PendingAgeThresholdMinutes=15
+```
+
+For local convenience, the tool falls back to `AzureWebJobsStorage`, the `reports` container, and the `reportstatuses` Table when dedicated values are not present. A pending-age override can also be supplied on the command line:
+
+```powershell
+dotnet run --project .\src\ReportReconciliationTool -- --pending-age-minutes 30
+# Optional machine-readable output:
+dotnet run --project .\src\ReportReconciliationTool -- --json
+```
+
+A complete scan exits with code `0`, even when findings are present. An incomplete scan exits with code `2`; an operational or configuration failure exits with code `1`. Cancellation also returns code `2`.
+
+The supported findings are:
+
+- `PendingMayBeStuck`: a `Pending` record is older than the configured 15-minute default threshold. This does not prove that a Queue message is absent because Queue and Table operations are not transactional and a message may be invisible or delayed.
+- `ExpiredProcessingLease`: a persisted `Processing` lease has expired. Existing Queue retry and lease-reclamation behavior remains responsible for recovery; the tool does not clear or replace the lease.
+- `CompletedBlobMissing`: a completed Blob scan established that the deterministic Blob for a `Completed` report is absent.
+- `CompletedBlobReferenceInvalid`: a `Completed` record does not reference the configured container and `reports/{id:N}.csv` name.
+- `CompletedBlobContentTypeMismatch` and `CompletedBlobLengthMismatch`: completed Table metadata differs from the observed Blob properties.
+- `NonCompletedReportHasBlob`: a deterministic Blob exists for a report that is not `Completed`. An active Processing lease may make this normal during completion; Blob presence alone never promotes the report to `Completed`.
+- `OrphanBlobCandidate`: a deterministic Blob has no matching Table record after both scans completed. It is a candidate only; the tool never deletes it.
+- `UnknownBlobName`: a Blob in the configured report container does not follow the deterministic report naming contract.
+- `StatusRecordUnreadable`: a Table entity could not be converted using the existing status conventions.
+- `InspectionIncomplete`: Table or Blob enumeration did not complete.
+
+Table and Blob scans are not atomic. Missing-Blob conclusions are suppressed when Blob enumeration is incomplete. Orphan conclusions are suppressed when either the Table or Blob scan is incomplete. Storage failures are reported as incomplete inspection rather than being treated as missing records or missing Blobs. Malformed Table entities are surfaced and make the Table scan incomplete.
+
+The reconciliation operation is read-only: it does not update Table status, enqueue Queue messages, regenerate reports, delete or overwrite Blobs, or add a persistence table. It does not replace the existing 45-second processing lease, 60-second Queue retry timing, maximum dequeue count, poison-queue handling, deterministic Blob overwrite behavior, JWT validation, or owner authorization. No public administration endpoint or Timer trigger was added.
+
+Structured reconciliation EventIds use the `2830`-`2834` range. Logs and console output omit owner identities, tokens, connection strings, SAS values, Blob URI query strings, Queue message bodies, report contents, raw exception messages, and stack traces. Findings can be repeated by later scans; Phase 2.9 intentionally does not persist reconciliation history.

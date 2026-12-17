@@ -66,6 +66,11 @@ builder.Services.AddSingleton<AzureBlobReportStorage>();
 builder.Services.AddSingleton<IReportStorage>(serviceProvider =>
     serviceProvider.GetRequiredService<AzureBlobReportStorage>());
 
+builder.Services.AddSingleton<IReportStatusScanner, AzureTableReportStatusScanner>();
+builder.Services.AddSingleton<IReportBlobInspector, AzureBlobReportInspector>();
+builder.Services.AddSingleton<TimeProvider>(TimeProvider.System);
+builder.Services.AddSingleton<IReportReconciliationService, ReportReconciliationService>();
+
 builder.Services.AddSingleton<IReportDataProvider, SalesReportDataProvider>();
 builder.Services.AddSingleton<CsvSerializer>();
 builder.Services.AddSingleton<IReportCsvGenerator, ReportCsvGenerator>();
