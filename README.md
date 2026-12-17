@@ -303,3 +303,13 @@ The local HS256 configuration is intentionally limited to this local project sco
 ## Phase 2.7: Reliability and failure recovery
 
 Queue retry timing, the independent Table processing lease, poison transitions, ETag conflict handling, and Blob/Table partial-failure behavior are described above. Phase 2.7 retains the existing queue contract, deterministic Blob naming, and local Azurite-based workflow.
+
+## Phase 2.8: Observability and structured logging
+
+The application uses the standard .NET `ILogger<T>` infrastructure with a centralized event catalog in `src/ReportFunctions/Logging/ReportLog.cs`. Important lifecycle events use stable EventIds in the `2800`-`2820` range and structured named properties.
+
+`ReportJobId` is the primary correlation value and is included explicitly on important report lifecycle events. Logging scopes are supplemental only; report correlation does not depend on scopes appearing in Functions Host console output. Processing logs use the persisted Table `AttemptCount` and measure `ProcessingDurationMs` from successful processing claim through completion or failure.
+
+Application-generated failure logs use allowlisted metadata such as exception type, Azure status code, sanitized error code, failure category, storage operation, and queue stage. They do not log exception messages, `Exception.ToString()`, inner exception messages, raw responses, request URIs or headers, connection strings, tokens, SAS values, report contents, queue messages, or stack traces as structured properties. Queue-trigger exceptions are still rethrown unchanged so the Functions Host can apply its existing retry and poison-queue behavior. Functions Host diagnostics remain outside complete application control.
+
+Expected client-side HTTP rejections are not logged at Warning or Error by default. Missing completed Blobs are Warning-level consistency failures; storage dependency failures are Error-level. Authentication diagnostics remain Debug-level and do not include tokens, claims, headers, or owner identities. Phase 2.8 does not add cloud monitoring, deployment, new packages, new correlation IDs, or queue-contract changes.

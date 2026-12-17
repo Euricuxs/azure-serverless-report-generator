@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Logging;
+using ReportFunctions.Logging;
 using ReportFunctions.Models;
 using ReportFunctions.Services;
 
@@ -35,7 +36,10 @@ public sealed class ReportJobPoisonQueueTriggerFunction
         }
         catch (JsonException exception)
         {
-            logger.LogWarning("A poison report job message could not be associated with a report ID. Message parsing exception type: {ExceptionType}.", exception.GetType().Name);
+            var metadata = ReportLog.DescribeException(exception);
+            logger.LogWarning(
+                "A poison report job message could not be associated with a report ID. Exception type {ExceptionType}.",
+                metadata.ExceptionType);
             return;
         }
 
@@ -45,35 +49,79 @@ public sealed class ReportJobPoisonQueueTriggerFunction
             return;
         }
 
-        var transition = await reportStatusRepository.TryMarkPoisonFailedAsync(
-            reportJob.Id,
-            "ProcessingFailed",
-            "The report exceeded the configured queue retry limit.",
-            DateTimeOffset.UtcNow,
-            cancellationToken);
+        using var reportScope = ReportLog.BeginReportScope(logger, reportJob.Id, reportJob.ReportType);
+        ReportPoisonTransitionResult transition;
+        try
+        {
+            transition = await reportStatusRepository.TryMarkPoisonFailedAsync(
+                reportJob.Id,
+                "ProcessingFailed",
+                "The report exceeded the configured queue retry limit.",
+                DateTimeOffset.UtcNow,
+                cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            var metadata = ReportLog.DescribeException(exception);
+            logger.LogError(
+                ReportLog.Events.ReportPoisonTransitionFailed,
+                "Poison status transition failed for {ReportJobId}. Storage operation {StorageOperation}, failure category {FailureCategory}, retryable {Retryable}, exception type {ExceptionType}, status code {StatusCode}, error code {ErrorCode}.",
+                reportJob.Id,
+                "TableStatus",
+                "PoisonQueue",
+                true,
+                metadata.ExceptionType,
+                metadata.StatusCode,
+                metadata.ErrorCode);
+            throw;
+        }
 
         switch (transition.Outcome)
         {
             case ReportPoisonTransitionOutcome.MarkedFailed:
-                logger.LogWarning("Report job {ReportJobId} was marked Failed after reaching the poison queue.", reportJob.Id);
+                logger.LogWarning(
+                    ReportLog.Events.ReportPoisonMarkedFailed,
+                    "Report job {ReportJobId} was marked Failed after reaching the poison queue. Report status {ReportStatus}, failure category {FailureCategory}.",
+                    reportJob.Id,
+                    ReportStatus.Failed,
+                    "PoisonQueue");
                 return;
             case ReportPoisonTransitionOutcome.AlreadyCompleted:
-                logger.LogInformation("Poison report job {ReportJobId} was already Completed; preserving terminal status.", reportJob.Id);
-                return;
             case ReportPoisonTransitionOutcome.AlreadyFailed:
-                logger.LogInformation("Poison report job {ReportJobId} was already Failed; preserving existing failure information.", reportJob.Id);
-                return;
             case ReportPoisonTransitionOutcome.SubmissionFailed:
-                logger.LogInformation("Poison report job {ReportJobId} was already SubmissionFailed; preserving terminal status.", reportJob.Id);
+                logger.LogDebug(
+                    ReportLog.Events.ReportPoisonPreserved,
+                    "Poison report job {ReportJobId} was acknowledged with preserving outcome {PoisonOutcome}.",
+                    reportJob.Id,
+                    transition.Outcome);
                 return;
             case ReportPoisonTransitionOutcome.ActiveLease:
-                logger.LogInformation("Poison report job {ReportJobId} found an active newer processing lease; acknowledging this old poison message without changing the report.", reportJob.Id);
+                logger.LogInformation(
+                    ReportLog.Events.ReportPoisonPreserved,
+                    "Poison report job {ReportJobId} found an active newer processing lease; acknowledging this old poison message without changing the report.",
+                    reportJob.Id);
                 return;
             case ReportPoisonTransitionOutcome.Missing:
-                logger.LogWarning("Poison report job {ReportJobId} has no status record; acknowledging without creating a record.", reportJob.Id);
+                logger.LogWarning(
+                    ReportLog.Events.ReportPoisonPreserved,
+                    "Poison report job {ReportJobId} has no status record; acknowledging without creating a record.",
+                    reportJob.Id);
                 return;
             case ReportPoisonTransitionOutcome.ConcurrencyConflict:
-                throw new ReportStatusConcurrencyException($"Poison failure transition conflicted for report job {reportJob.Id}.");
+                var concurrencyException = new ReportStatusConcurrencyException($"Poison failure transition conflicted for report job {reportJob.Id}.");
+                logger.LogError(
+                    ReportLog.Events.ReportPoisonTransitionFailed,
+                    "Poison status transition conflicted for {ReportJobId}. Storage operation {StorageOperation}, failure category {FailureCategory}, retryable {Retryable}, exception type {ExceptionType}.",
+                    reportJob.Id,
+                "TableStatus",
+                "PoisonQueue",
+                    true,
+                    concurrencyException.GetType().Name);
+                throw concurrencyException;
             default:
                 throw new InvalidOperationException("The poison failure transition returned an unknown result.");
         }

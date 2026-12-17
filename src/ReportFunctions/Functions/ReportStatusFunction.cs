@@ -2,9 +2,10 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Logging;
+using ReportFunctions.Logging;
 using ReportFunctions.Models;
-using ReportFunctions.Services;
 using ReportFunctions.Security;
+using ReportFunctions.Services;
 
 namespace ReportFunctions.Functions;
 
@@ -40,6 +41,7 @@ public sealed class ReportStatusFunction
             return new BadRequestObjectResult(new { error = "Report ID must be a valid identifier." });
         }
 
+        using var reportScope = ReportLog.BeginReportScope(logger, reportId);
         ReportStatusRecord? record;
         try
         {
@@ -51,16 +53,33 @@ public sealed class ReportStatusFunction
         }
         catch (Exception exception)
         {
-            logger.LogError(exception, "Report status lookup failed for {ReportJobId}.", reportId);
+            var metadata = ReportLog.DescribeException(exception);
+            logger.LogError(
+                ReportLog.Events.ReportStatusLookupFailed,
+                "Report status lookup failed for {ReportJobId}. Storage operation {StorageOperation}, failure category {FailureCategory}, exception type {ExceptionType}, status code {StatusCode}, error code {ErrorCode}.",
+                reportId,
+                "TableStatus",
+                "StatusLookup",
+                metadata.ExceptionType,
+                metadata.StatusCode,
+                metadata.ErrorCode);
             return new ObjectResult(new { error = "Report status is temporarily unavailable." })
             {
                 StatusCode = StatusCodes.Status503ServiceUnavailable
             };
         }
 
-        return record is null
-            ? new NotFoundObjectResult(new { error = "Report was not found." })
-            : new OkObjectResult(ToResponse(record));
+        if (record is null)
+        {
+            return new NotFoundObjectResult(new { error = "Report was not found." });
+        }
+
+        logger.LogDebug(
+            ReportLog.Events.ReportStatusRetrieved,
+            "Report status retrieved for {ReportJobId} with report status {ReportStatus}.",
+            reportId,
+            record.Status);
+        return new OkObjectResult(ToResponse(record));
     }
 
     private static UnauthorizedObjectResult AuthenticationRequired() => new(new { error = "Authentication is required." });

@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Logging;
+using ReportFunctions.Logging;
 using ReportFunctions.Models;
 using ReportFunctions.Services;
 
@@ -46,52 +48,109 @@ public sealed class ReportJobQueueTriggerFunction
         }
         catch (JsonException exception)
         {
-            logger.LogWarning(exception, "Report job queue message could not be deserialized.");
+            var metadata = ReportLog.DescribeException(exception);
+            logger.LogWarning(
+                "Report job queue message could not be deserialized. Exception type {ExceptionType}.",
+                metadata.ExceptionType);
             throw new InvalidDataException("The report job queue message is not valid JSON.", exception);
         }
 
         var validationErrors = ReportJobValidator.Validate(reportJob);
         if (validationErrors.Count > 0)
         {
-            logger.LogWarning("Report job {ReportJobId} failed validation: {ValidationErrors}", reportJob.Id, string.Join("; ", validationErrors));
+            logger.LogWarning(
+                "Report job {ReportJobId} failed validation: {ValidationErrors}",
+                reportJob.Id,
+                string.Join("; ", validationErrors));
             throw new InvalidDataException($"The report job message is invalid: {string.Join("; ", validationErrors)}");
         }
 
+        using var reportScope = ReportLog.BeginReportScope(logger, reportJob.Id, reportJob.ReportType);
         var leaseId = Guid.NewGuid().ToString("N");
-        var claim = await reportStatusRepository.TryClaimProcessingAsync(
-            reportJob.Id,
-            leaseId,
-            DateTimeOffset.UtcNow,
-            ProcessingLeaseDuration,
-            cancellationToken);
+        ReportStatusClaimResult claim;
+
+        try
+        {
+            claim = await reportStatusRepository.TryClaimProcessingAsync(
+                reportJob.Id,
+                leaseId,
+                DateTimeOffset.UtcNow,
+                ProcessingLeaseDuration,
+                cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            var metadata = ReportLog.DescribeException(exception);
+            logger.LogError(
+                ReportLog.Events.ReportStatusClaimFailed,
+                "Report status claim failed for {ReportJobId}. Storage operation {StorageOperation}, failure category {FailureCategory}, exception type {ExceptionType}, status code {StatusCode}, error code {ErrorCode}, retryable {Retryable}.",
+                reportJob.Id,
+                "TableStatus",
+                "StatusClaim",
+                metadata.ExceptionType,
+                metadata.StatusCode,
+                metadata.ErrorCode,
+                true);
+            throw;
+        }
 
         switch (claim.Outcome)
         {
             case ReportStatusClaimOutcome.AlreadyCompleted:
             case ReportStatusClaimOutcome.AlreadyFailed:
-                logger.LogInformation("Report job {ReportJobId} is already terminal with claim outcome {ClaimOutcome}; skipping processing.", reportJob.Id, claim.Outcome);
+                logger.LogDebug(
+                    ReportLog.Events.ReportProcessingSkipped,
+                    "Report job {ReportJobId} is already terminal with claim outcome {ClaimOutcome}; skipping processing.",
+                    reportJob.Id,
+                    claim.Outcome);
                 return;
             case ReportStatusClaimOutcome.SubmissionFailed:
-                logger.LogInformation("Report job {ReportJobId} has terminal SubmissionFailed status; skipping processing.", reportJob.Id);
+                logger.LogDebug(
+                    ReportLog.Events.ReportProcessingSkipped,
+                    "Report job {ReportJobId} has terminal SubmissionFailed status; skipping processing.",
+                    reportJob.Id);
                 return;
             case ReportStatusClaimOutcome.ActiveLease:
-                logger.LogWarning("Report job {ReportJobId} is already owned by an active processing lease; allowing the queue retry to remain retryable.", reportJob.Id);
+                logger.LogWarning(
+                    ReportLog.Events.ReportProcessingLeaseRejected,
+                    "Report job {ReportJobId} is already owned by an active processing lease; allowing the queue retry to remain retryable. Failure category {FailureCategory}, claim outcome {ClaimOutcome}, retryable {Retryable}.",
+                    reportJob.Id,
+                    "ActiveLease",
+                    claim.Outcome,
+                    true);
                 throw new InvalidOperationException("The report job is currently being processed by another worker.");
             case ReportStatusClaimOutcome.Missing:
                 throw new InvalidDataException($"No report status record exists for report job {reportJob.Id}.");
             case ReportStatusClaimOutcome.ConcurrencyConflict:
-                logger.LogWarning("Report job {ReportJobId} processing claim conflicted with another worker.", reportJob.Id);
+                logger.LogWarning(
+                    ReportLog.Events.ReportProcessingLeaseRejected,
+                    "Report job {ReportJobId} processing claim conflicted with another worker. Failure category {FailureCategory}, claim outcome {ClaimOutcome}, retryable {Retryable}.",
+                    reportJob.Id,
+                    "ConcurrencyConflict",
+                    claim.Outcome,
+                    true);
                 throw new InvalidOperationException("The report job processing claim conflicted with another worker.");
             case ReportStatusClaimOutcome.Claimed:
-                logger.LogInformation("Claimed report job {ReportJobId} for processing.", reportJob.Id);
+                ReportLog.ProcessingStarted(logger, reportJob.Id, ReportStatus.Processing.ToString(), claim.Outcome.ToString(), claim.Record?.AttemptCount);
                 break;
             case ReportStatusClaimOutcome.LeaseReclaimed:
-                logger.LogWarning("Reclaimed expired processing lease for report job {ReportJobId}.", reportJob.Id);
+                logger.LogWarning(
+                    ReportLog.Events.ReportProcessingLeaseReclaimed,
+                    "Reclaimed an expired processing lease for {ReportJobId}. Report status {ReportStatus}, claim outcome {ClaimOutcome}, attempt count {AttemptCount}.",
+                    reportJob.Id,
+                    ReportStatus.Processing,
+                    claim.Outcome,
+                    claim.Record?.AttemptCount);
                 break;
             default:
                 throw new InvalidOperationException("The report job processing claim returned an unknown result.");
         }
 
+        var processingStopwatch = Stopwatch.StartNew();
         cancellationToken.ThrowIfCancellationRequested();
         GeneratedReport generatedReport;
         try
@@ -105,10 +164,28 @@ public sealed class ReportJobQueueTriggerFunction
         }
         catch (Exception exception)
         {
-            logger.LogError(exception, "Report job {ReportJobId} failed during CSV generation.", reportJob.Id);
+            var metadata = ReportLog.DescribeException(exception);
+            logger.LogError(
+                ReportLog.Events.ReportGenerationFailed,
+                "Report generation failed for {ReportJobId}. Failure category {FailureCategory}, retryable {Retryable}, processing duration {ProcessingDurationMs} ms, exception type {ExceptionType}, status code {StatusCode}, error code {ErrorCode}.",
+                reportJob.Id,
+                "Generation",
+                true,
+                processingStopwatch.ElapsedMilliseconds,
+                metadata.ExceptionType,
+                metadata.StatusCode,
+                metadata.ErrorCode);
             throw;
         }
-        logger.LogInformation("Generated report {ReportJobId} for report type {ReportType}: file {FileName}, content type {ContentType}, content length {ContentLength} bytes.", reportJob.Id, reportJob.ReportType, generatedReport.FileName, generatedReport.ContentType, generatedReport.Content.Length);
+
+        logger.LogDebug(
+            ReportLog.Events.ReportGenerationSucceeded,
+            "Generated report {ReportJobId} for report type {ReportType}: file {FileName}, content type {ContentType}, content length {ContentLength} bytes.",
+            reportJob.Id,
+            ReportLog.SafeValue(reportJob.ReportType, 100),
+            generatedReport.FileName,
+            generatedReport.ContentType,
+            generatedReport.Content.LongLength);
 
         cancellationToken.ThrowIfCancellationRequested();
         ReportStorageReference storageReference;
@@ -123,10 +200,31 @@ public sealed class ReportJobQueueTriggerFunction
         }
         catch (Exception exception)
         {
-            logger.LogError(exception, "Report job {ReportJobId} failed during Blob storage.", reportJob.Id);
+            var metadata = ReportLog.DescribeException(exception);
+            logger.LogError(
+                ReportLog.Events.BlobUploadFailed,
+                "Blob upload failed for {ReportJobId}. Storage operation {StorageOperation}, failure category {FailureCategory}, retryable {Retryable}, processing duration {ProcessingDurationMs} ms, exception type {ExceptionType}, status code {StatusCode}, error code {ErrorCode}.",
+                reportJob.Id,
+                "BlobUpload",
+                "BlobUpload",
+                true,
+                processingStopwatch.ElapsedMilliseconds,
+                metadata.ExceptionType,
+                metadata.StatusCode,
+                metadata.ErrorCode);
             throw;
         }
-        logger.LogInformation("Stored report {ReportJobId} for report type {ReportType}: container {ContainerName}, blob {BlobName}, content type {ContentType}, content length {ContentLength} bytes.", reportJob.Id, reportJob.ReportType, storageReference.ContainerName, storageReference.BlobName, storageReference.ContentType, storageReference.ContentLength);
+
+        logger.LogInformation(
+            ReportLog.Events.BlobUploadSucceeded,
+            "Stored report {ReportJobId} for report type {ReportType}: storage operation {StorageOperation}, container {ContainerName}, blob {BlobName}, content type {ContentType}, content length {ContentLength} bytes.",
+            reportJob.Id,
+            ReportLog.SafeValue(reportJob.ReportType, 100),
+            "BlobUpload",
+            storageReference.ContainerName,
+            storageReference.BlobName,
+            storageReference.ContentType,
+            storageReference.ContentLength);
 
         cancellationToken.ThrowIfCancellationRequested();
         try
@@ -140,10 +238,26 @@ public sealed class ReportJobQueueTriggerFunction
         }
         catch (Exception exception)
         {
-            logger.LogError(exception, "Report job {ReportJobId} failed during completion persistence after Blob storage succeeded.", reportJob.Id);
+            var metadata = ReportLog.DescribeException(exception);
+            logger.LogError(
+                ReportLog.Events.ReportStatusCompletionFailed,
+                "Report status completion failed for {ReportJobId} after Blob storage succeeded. Storage operation {StorageOperation}, failure category {FailureCategory}, retryable {Retryable}, processing duration {ProcessingDurationMs} ms, exception type {ExceptionType}, status code {StatusCode}, error code {ErrorCode}.",
+                reportJob.Id,
+                "TableStatus",
+                "StatusCompletion",
+                true,
+                processingStopwatch.ElapsedMilliseconds,
+                metadata.ExceptionType,
+                metadata.StatusCode,
+                metadata.ErrorCode);
             throw;
         }
 
-        logger.LogInformation("Report job {ReportJobId} completed successfully.", reportJob.Id);
+        ReportLog.ProcessingCompleted(
+            logger,
+            reportJob.Id,
+            ReportStatus.Completed.ToString(),
+            claim.Record?.AttemptCount,
+            processingStopwatch.ElapsedMilliseconds);
     }
 }

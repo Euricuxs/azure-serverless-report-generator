@@ -2,9 +2,10 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Logging;
+using ReportFunctions.Logging;
 using ReportFunctions.Models;
-using ReportFunctions.Services;
 using ReportFunctions.Security;
+using ReportFunctions.Services;
 
 namespace ReportFunctions.Functions;
 
@@ -46,6 +47,7 @@ public sealed class ReportDownloadFunction
             return new BadRequestObjectResult(new { error = "Report ID must be a valid identifier." });
         }
 
+        using var reportScope = ReportLog.BeginReportScope(logger, reportId);
         ReportStatusRecord? record;
         try
         {
@@ -57,7 +59,16 @@ public sealed class ReportDownloadFunction
         }
         catch (Exception exception)
         {
-            logger.LogError(exception, "Report download status lookup failed for {ReportJobId}.", reportId);
+            var metadata = ReportLog.DescribeException(exception);
+            logger.LogError(
+                ReportLog.Events.ReportStatusLookupFailed,
+                "Report download status lookup failed for {ReportJobId}. Storage operation {StorageOperation}, failure category {FailureCategory}, exception type {ExceptionType}, status code {StatusCode}, error code {ErrorCode}.",
+                reportId,
+                "TableStatus",
+                "StatusLookup",
+                metadata.ExceptionType,
+                metadata.StatusCode,
+                metadata.ErrorCode);
             return ServiceUnavailable();
         }
 
@@ -80,8 +91,11 @@ public sealed class ReportDownloadFunction
             !string.Equals(blobName, expectedBlobName, StringComparison.Ordinal))
         {
             logger.LogError(
-                "Completed report {ReportJobId} has an invalid Blob storage reference.",
-                reportId);
+                ReportLog.Events.ReportDownloadStorageFailed,
+                "Completed report {ReportJobId} has an invalid Blob storage reference. Storage operation {StorageOperation}, failure category {FailureCategory}.",
+                reportId,
+                "BlobDownload",
+                "InvalidStorageReference");
             return ServiceUnavailable();
         }
 
@@ -96,19 +110,42 @@ public sealed class ReportDownloadFunction
         {
             throw;
         }
-        catch (ReportBlobNotFoundException exception)
+        catch (ReportBlobNotFoundException)
         {
-            logger.LogWarning(exception, "Completed report file was not found for {ReportJobId}.", reportId);
+            logger.LogWarning(
+                ReportLog.Events.ReportDownloadBlobMissing,
+                "Completed report file was not found for {ReportJobId}. Storage operation {StorageOperation}, failure category {FailureCategory}.",
+                reportId,
+                "BlobDownload",
+                "BlobMissing");
             return new NotFoundObjectResult(new { error = "Report file was not found." });
         }
         catch (ArgumentException exception)
         {
-            logger.LogError(exception, "Completed report {ReportJobId} has an invalid storage reference.", reportId);
+            var metadata = ReportLog.DescribeException(exception);
+            logger.LogError(
+                ReportLog.Events.ReportDownloadStorageFailed,
+                "Completed report {ReportJobId} has an invalid storage reference. Storage operation {StorageOperation}, failure category {FailureCategory}, exception type {ExceptionType}, status code {StatusCode}, error code {ErrorCode}.",
+                reportId,
+                "BlobDownload",
+                "InvalidStorageReference",
+                metadata.ExceptionType,
+                metadata.StatusCode,
+                metadata.ErrorCode);
             return ServiceUnavailable();
         }
         catch (Exception exception)
         {
-            logger.LogError(exception, "Report Blob download failed for {ReportJobId}.", reportId);
+            var metadata = ReportLog.DescribeException(exception);
+            logger.LogError(
+                ReportLog.Events.ReportDownloadStorageFailed,
+                "Report Blob download failed for {ReportJobId}. Storage operation {StorageOperation}, failure category {FailureCategory}, exception type {ExceptionType}, status code {StatusCode}, error code {ErrorCode}.",
+                reportId,
+                "BlobDownload",
+                "BlobDownload",
+                metadata.ExceptionType,
+                metadata.StatusCode,
+                metadata.ErrorCode);
             return ServiceUnavailable();
         }
 
@@ -121,7 +158,13 @@ public sealed class ReportDownloadFunction
                 EnableRangeProcessing = false
             };
 
-            logger.LogInformation("Report {ReportJobId} download started.", reportId);
+            logger.LogInformation(
+                ReportLog.Events.ReportDownloadAccepted,
+                "Report download accepted for {ReportJobId}. Storage operation {StorageOperation}, report status {ReportStatus}, content length {ContentLength}.",
+                reportId,
+                "BlobDownload",
+                ReportStatus.Completed,
+                download.ContentLength);
             return result;
         }
         catch

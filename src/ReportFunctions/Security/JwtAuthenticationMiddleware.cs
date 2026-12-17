@@ -10,6 +10,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using ReportFunctions.Configuration;
+using ReportFunctions.Logging;
 
 namespace ReportFunctions.Security;
 
@@ -103,12 +104,20 @@ public sealed class JwtAuthenticationMiddleware : IFunctionsWorkerMiddleware
         {
             if (!HasExactlyOneTopLevelSubjectProperty(token))
             {
+                logger.LogDebug(
+                    ReportLog.Events.AuthenticationValidationFailed,
+                    "JWT validation rejected a request. Failure category {FailureCategory}.",
+                    "MalformedToken");
                 return null;
             }
 
             var validationResult = await tokenHandler.ValidateTokenAsync(token, validationParameters);
             if (!validationResult.IsValid || validationResult.ClaimsIdentity is null)
             {
+                logger.LogDebug(
+                    ReportLog.Events.AuthenticationValidationFailed,
+                    "JWT validation rejected a request. Failure category {FailureCategory}.",
+                    "TokenValidationFailed");
                 return null;
             }
 
@@ -118,12 +127,20 @@ public sealed class JwtAuthenticationMiddleware : IFunctionsWorkerMiddleware
 
             if (subjectClaims.Length != 1)
             {
+                logger.LogDebug(
+                    ReportLog.Events.AuthenticationValidationFailed,
+                    "JWT validation rejected a request. Failure category {FailureCategory}.",
+                    "SubjectClaimCount");
                 return null;
             }
 
             var subject = subjectClaims[0].Value;
             if (subjectClaims[0].ValueType != ClaimValueTypes.String || !IsValidSubject(subject))
             {
+                logger.LogDebug(
+                    ReportLog.Events.AuthenticationValidationFailed,
+                    "JWT validation rejected a request. Failure category {FailureCategory}.",
+                    "InvalidSubject");
                 return null;
             }
 
@@ -131,11 +148,13 @@ public sealed class JwtAuthenticationMiddleware : IFunctionsWorkerMiddleware
         }
         catch (Exception exception)
         {
-            logger.LogDebug("JWT validation rejected a request. Exception type: {ExceptionType}.", exception.GetType().Name);
+            logger.LogDebug(
+                ReportLog.Events.AuthenticationValidationFailed,
+                "JWT validation rejected a request. Exception type {ExceptionType}.",
+                exception.GetType().Name);
             return null;
         }
     }
-
     internal static bool HasExactlyOneTopLevelSubjectProperty(string token)
     {
         var segments = token.Split('.');
@@ -192,6 +211,7 @@ public sealed class JwtAuthenticationMiddleware : IFunctionsWorkerMiddleware
             return false;
         }
     }
+
     private static bool TryGetBearerToken(HttpRequest request, out string token)
     {
         token = string.Empty;

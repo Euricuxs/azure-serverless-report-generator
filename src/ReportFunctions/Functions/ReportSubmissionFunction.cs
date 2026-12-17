@@ -3,9 +3,10 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Logging;
+using ReportFunctions.Logging;
 using ReportFunctions.Models;
-using ReportFunctions.Services;
 using ReportFunctions.Security;
+using ReportFunctions.Services;
 
 namespace ReportFunctions.Functions;
 
@@ -78,6 +79,8 @@ public sealed class ReportSubmissionFunction
             LastUpdatedAt = reportJob.CreatedAt
         };
 
+        using var reportScope = ReportLog.BeginReportScope(logger, reportJob.Id, reportJob.ReportType);
+
         try
         {
             await reportStatusRepository.CreatePendingAsync(statusRecord, cancellationToken);
@@ -90,13 +93,20 @@ public sealed class ReportSubmissionFunction
         }
         catch (QueueSubmissionException exception)
         {
-            if (exception.OutcomeIsAmbiguous)
+            var metadata = ReportLog.DescribeException(exception.InnerException ?? exception);
+            logger.LogError(
+                ReportLog.Events.ReportQueueSubmissionFailed,
+                "Queue submission failed for {ReportJobId}. Failure category {FailureCategory}, queue stage {QueueStage}, ambiguous outcome {OutcomeIsAmbiguous}, exception type {ExceptionType}, status code {StatusCode}, error code {ErrorCode}.",
+                reportJob.Id,
+                exception.OutcomeIsAmbiguous ? "QueueSubmissionAmbiguous" : "QueueSubmissionRejected",
+                exception.Stage,
+                exception.OutcomeIsAmbiguous,
+                metadata.ExceptionType,
+                metadata.StatusCode,
+                metadata.ErrorCode);
+
+            if (!exception.OutcomeIsAmbiguous)
             {
-                logger.LogError(exception, "Queue submission outcome is unresolved for report job {ReportJobId}.", reportJob.Id);
-            }
-            else
-            {
-                logger.LogError(exception, "Queue submission was rejected for report job {ReportJobId}.", reportJob.Id);
                 try
                 {
                     await reportStatusRepository.MarkSubmissionFailedAsync(reportJob.Id, "QueueSubmissionFailed", cancellationToken);
@@ -105,10 +115,18 @@ public sealed class ReportSubmissionFunction
                 {
                     throw;
                 }
-
                 catch (Exception statusException)
                 {
-                    logger.LogError(statusException, "Could not persist SubmissionFailed for report job {ReportJobId}.", reportJob.Id);
+                    var statusMetadata = ReportLog.DescribeException(statusException);
+                    logger.LogError(
+                        ReportLog.Events.ReportSubmissionStatusPersistenceFailed,
+                        "Could not persist SubmissionFailed for {ReportJobId}. Storage operation {StorageOperation}, failure category {FailureCategory}, exception type {ExceptionType}, status code {StatusCode}, error code {ErrorCode}.",
+                        reportJob.Id,
+                        "TableStatus",
+                        "SubmissionStatusPersistence",
+                        statusMetadata.ExceptionType,
+                        statusMetadata.StatusCode,
+                        statusMetadata.ErrorCode);
                     return new ObjectResult(new { error = "The report submission status could not be persisted." })
                     {
                         StatusCode = StatusCodes.Status503ServiceUnavailable
@@ -123,12 +141,26 @@ public sealed class ReportSubmissionFunction
         }
         catch (Exception exception)
         {
-            logger.LogError(exception, "Report job submission failed for {ReportJobId}.", reportJob.Id);
+            var metadata = ReportLog.DescribeException(exception);
+            logger.LogError(
+                ReportLog.Events.ReportQueueSubmissionFailed,
+                "Report submission failed for {ReportJobId}. Failure category {FailureCategory}, exception type {ExceptionType}, status code {StatusCode}, error code {ErrorCode}.",
+                reportJob.Id,
+                "Submission",
+                metadata.ExceptionType,
+                metadata.StatusCode,
+                metadata.ErrorCode);
             return new ObjectResult(new { error = "The report job could not be submitted." })
             {
                 StatusCode = StatusCodes.Status500InternalServerError
             };
         }
+
+        ReportLog.SubmissionAccepted(
+            logger,
+            reportJob.Id,
+            ReportLog.SafeValue(reportJob.ReportType, 100) ?? string.Empty,
+            statusRecord.Status.ToString());
 
         return new ObjectResult(new
         {
