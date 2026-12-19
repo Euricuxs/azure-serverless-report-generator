@@ -180,6 +180,7 @@ public sealed class JwtAuthenticationMiddlewareTests
 
         Assert.That(await ValidateAsync(token), Is.Null);
     }
+    [Test]
     public async Task ValidateToken_WithMalformedJwtPayloadRejects()
     {
         Assert.That(await ValidateAsync(AuthenticationTestSupport.CreateRawToken("{")), Is.Null);

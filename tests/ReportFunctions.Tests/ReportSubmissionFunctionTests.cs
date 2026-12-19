@@ -27,6 +27,7 @@ public sealed class ReportSubmissionFunctionTests
         queue.Verify(item => item.EnqueueAsync(It.IsAny<ReportJob>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Test]
     public async Task Run_WithValidRequest_EnqueuesPendingJobAndReturnsAccepted()
     {
         var queue = new Mock<IReportJobQueue>();

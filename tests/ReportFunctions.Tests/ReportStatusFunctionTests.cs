@@ -50,6 +50,7 @@ public sealed class ReportStatusFunctionTests
         Assert.That(result, Is.TypeOf<NotFoundObjectResult>());
     }
 
+    [Test]
     public async Task Run_WithCompletedRecord_ReturnsPublicMetadataWithoutLeaseOrUri()
     {
         var id = Guid.NewGuid();

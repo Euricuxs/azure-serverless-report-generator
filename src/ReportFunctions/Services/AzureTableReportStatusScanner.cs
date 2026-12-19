@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Azure.Data.Tables;
 using Microsoft.Extensions.Options;
 using ReportFunctions.Configuration;
@@ -9,10 +10,21 @@ namespace ReportFunctions.Services;
 public sealed class AzureTableReportStatusScanner : IReportStatusScanner
 {
     private readonly TableClient tableClient;
+    private readonly int? pageSizeHint;
+    private readonly Func<CancellationToken, IAsyncEnumerable<TableEntity>> entitySource;
 
     public AzureTableReportStatusScanner(
         TableClient tableClient,
         IOptions<ReportStatusStorageOptions> options)
+        : this(tableClient, options, null, null)
+    {
+    }
+
+    internal AzureTableReportStatusScanner(
+        TableClient tableClient,
+        IOptions<ReportStatusStorageOptions> options,
+        int? pageSizeHint,
+        Func<CancellationToken, IAsyncEnumerable<TableEntity>>? entitySource)
     {
         ArgumentNullException.ThrowIfNull(tableClient);
         ArgumentNullException.ThrowIfNull(options);
@@ -22,7 +34,14 @@ public sealed class AzureTableReportStatusScanner : IReportStatusScanner
             throw new InvalidOperationException(string.Join(" ", errors));
         }
 
+        if (pageSizeHint is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(pageSizeHint));
+        }
+
         this.tableClient = tableClient;
+        this.pageSizeHint = pageSizeHint;
+        this.entitySource = entitySource ?? EnumerateEntitiesFromTableAsync;
     }
 
     public async Task<ReportStatusScanResult> EnumerateAsync(CancellationToken cancellationToken = default)
@@ -32,9 +51,7 @@ public sealed class AzureTableReportStatusScanner : IReportStatusScanner
 
         try
         {
-            await foreach (var entity in tableClient.QueryAsync<TableEntity>(
-                filter: $"PartitionKey eq '{AzureTableReportStatusRepository.PartitionKeyValue}'",
-                cancellationToken: cancellationToken))
+            await foreach (var entity in entitySource(cancellationToken).WithCancellation(cancellationToken))
             {
                 try
                 {
@@ -65,6 +82,22 @@ public sealed class AzureTableReportStatusScanner : IReportStatusScanner
         }
 
         return new ReportStatusScanResult(records, findings, findings.All(item => item.Kind != ReconciliationFindingKind.StatusRecordUnreadable), null);
+    }
+
+    private async IAsyncEnumerable<TableEntity> EnumerateEntitiesFromTableAsync(
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        var query = tableClient.QueryAsync<TableEntity>(
+            filter: $"PartitionKey eq '{AzureTableReportStatusRepository.PartitionKeyValue}'",
+            cancellationToken: cancellationToken);
+
+        await foreach (var page in query.AsPages(pageSizeHint: pageSizeHint).WithCancellation(cancellationToken))
+        {
+            foreach (var entity in page.Values)
+            {
+                yield return entity;
+            }
+        }
     }
 
     private static bool IsMalformedEntity(Exception exception) =>

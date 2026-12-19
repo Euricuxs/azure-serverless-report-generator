@@ -45,6 +45,7 @@ public sealed class ReportDownloadFunctionTests
         storage.Verify(item => item.DownloadAsync(It.IsAny<ReportStorageLocation>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Test]
     public async Task Run_WhenReportDoesNotExist_ReturnsNotFound()
     {
         var repository = new Mock<IReportStatusRepository>();

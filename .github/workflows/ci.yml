@@ -1,0 +1,201 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_VERSION: 10.0.x
+  FUNCTIONS_CORE_TOOLS_VERSION: 4.17.0
+  # The current solution contains 32 [Category("Integration")] tests. Update this gate when that set changes.
+  EXPECTED_INTEGRATION_TESTS: 32
+
+jobs:
+  build-and-unit-test:
+    name: Build and unit tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore
+        run: dotnet restore ./AzureServerlessReportGenerator.sln
+
+      - name: Release build
+        run: dotnet build ./AzureServerlessReportGenerator.sln --configuration Release --no-restore
+
+      - name: Unit tests
+        run: dotnet test ./AzureServerlessReportGenerator.sln --configuration Release --no-build --filter "Category!=Integration"
+
+  azurite-integration-test:
+    name: Azurite integration tests
+    runs-on: ubuntu-latest
+    needs: build-and-unit-test
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Azure Functions Core Tools v4
+        run: npm install --global azure-functions-core-tools@${FUNCTIONS_CORE_TOOLS_VERSION} --unsafe-perm true
+
+      - name: Verify local tooling
+        run: |
+          dotnet --info
+          func --version
+          docker --version
+          docker compose version
+          curl --version
+          pwsh --version
+
+      - name: Restore
+        run: dotnet restore ./AzureServerlessReportGenerator.sln
+
+      - name: Release build
+        run: dotnet build ./AzureServerlessReportGenerator.sln --configuration Release --no-restore
+
+      - name: Start Azurite
+        run: docker compose -f ./infrastructure/docker-compose.yml up -d
+
+      - name: Wait for Azurite services
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          declare -A services=(
+            [blob]="http://127.0.0.1:10000/devstoreaccount1?comp=list"
+            [queue]="http://127.0.0.1:10001/devstoreaccount1?comp=list"
+            [table]="http://127.0.0.1:10002/devstoreaccount1/Tables"
+          )
+
+          for service in "${!services[@]}"; do
+            headers="$(mktemp)"
+            ready=false
+            for attempt in {1..60}; do
+              if curl --silent --show-error --max-time 5 --dump-header "$headers" --output /dev/null "${services[$service]}"; then
+                if grep --ignore-case --quiet "^server: *Azurite-${service}/" "$headers"; then
+                  ready=true
+                  break
+                fi
+              fi
+              sleep 1
+            done
+            cat "$headers"
+            rm -f "$headers"
+            if [[ "$ready" != true ]]; then
+              echo "Azurite ${service} service did not return a service-level response from the expected endpoint."
+              exit 1
+            fi
+          done
+
+      - name: Integration tests
+        id: integration-tests
+        run: >-
+          dotnet test ./AzureServerlessReportGenerator.sln
+          --configuration Release
+          --no-build
+          --filter "Category=Integration"
+          --logger "trx;LogFileName=integration.trx"
+          --results-directory ./TestResults
+
+      - name: Validate integration test execution
+        if: always()
+        shell: pwsh
+        run: |
+          if ('${{ steps.integration-tests.outcome }}' -ne 'success') {
+              throw "The integration test command did not complete successfully. Outcome: ${{ steps.integration-tests.outcome }}"
+          }
+
+          $resultsDirectory = Join-Path $env:GITHUB_WORKSPACE 'TestResults'
+          $trxFiles = @(Get-ChildItem -LiteralPath $resultsDirectory -Filter '*.trx' -File -Recurse -ErrorAction SilentlyContinue)
+          if ($trxFiles.Count -ne 1) {
+              throw "Expected exactly one TRX file in $resultsDirectory, found $($trxFiles.Count)."
+          }
+
+          $trxPath = $trxFiles[0].FullName
+          try {
+              [xml]$trx = Get-Content -LiteralPath $trxPath -Raw -ErrorAction Stop
+          }
+          catch {
+              throw "The integration TRX file is missing or malformed: $trxPath. $($_.Exception.Message)"
+          }
+
+          $counters = $trx.SelectSingleNode("//*[local-name()='ResultSummary']/*[local-name()='Counters']")
+          if ($null -eq $counters) {
+              throw "The integration TRX file does not contain ResultSummary/Counters: $trxPath"
+          }
+
+          $expected = [int]$env:EXPECTED_INTEGRATION_TESTS
+          $counterNames = @(
+              'total', 'executed', 'passed', 'failed', 'error', 'timeout', 'aborted',
+              'inconclusive', 'passedButRunAborted', 'notRunnable', 'notExecuted',
+              'disconnected', 'warning', 'inProgress', 'pending')
+          $counterValues = @{}
+          foreach ($name in $counterNames) {
+              $attribute = $counters.Attributes[$name]
+              if ($null -eq $attribute) {
+                  throw "The integration TRX file is missing the '$name' counter: $trxPath"
+              }
+
+              $value = 0
+              if (-not [int]::TryParse($attribute.Value, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$value)) {
+                  throw "The integration TRX counter '$name' is not an integer: $($attribute.Value)"
+              }
+
+              $counterValues[$name] = $value
+          }
+
+          $nonPassedCounters = @(
+              'failed', 'error', 'timeout', 'aborted', 'inconclusive',
+              'passedButRunAborted', 'notRunnable', 'notExecuted',
+              'disconnected', 'warning', 'inProgress', 'pending')
+          $nonPassedValues = $nonPassedCounters | Where-Object { $counterValues[$_] -ne 0 }
+
+          $unitTestResults = @($trx.SelectNodes("//*[local-name()='UnitTestResult']"))
+          $nonPassedResults = @($unitTestResults | Where-Object { $_.GetAttribute('outcome') -ne 'Passed' })
+
+          Write-Host ("Integration TRX: total={0} executed={1} passed={2} expected={3}; non-passed counters={4}; result records={5}; non-passed result records={6}" -f `
+              $counterValues['total'], $counterValues['executed'], $counterValues['passed'], $expected,
+              (($nonPassedCounters | ForEach-Object { "$_=$($counterValues[$_])" }) -join ', '),
+              $unitTestResults.Count, $nonPassedResults.Count)
+
+          if ($counterValues['total'] -ne $expected -or
+              $counterValues['executed'] -ne $expected -or
+              $counterValues['passed'] -ne $expected -or
+              $nonPassedValues.Count -ne 0 -or
+              $unitTestResults.Count -ne $expected -or
+              $nonPassedResults.Count -ne 0) {
+              throw "Integration test execution was incomplete or unsuccessful. Expected exactly $expected passed UnitTestResult records and zero non-passed counters/results."
+          }
+
+      - name: Collect Azurite diagnostics
+        if: always()
+        run: docker compose -f ./infrastructure/docker-compose.yml logs --no-color azurite
+
+      - name: Stop Azurite
+        if: always()
+        run: docker compose -f ./infrastructure/docker-compose.yml down -v
+
+
+

@@ -208,8 +208,10 @@ internal sealed class FunctionsHostProcess : IAsyncDisposable
     public static async Task<FunctionsHostProcess> StartAsync(
         int port,
         string containerName = AzuriteTestSupport.DefaultContainerName,
-        string? statusTableName = null)
+        string? statusTableName = null,
+        string? storageConnectionString = null)
     {
+        storageConnectionString ??= AzuriteTestSupport.ConnectionString;
         var startInfo = new ProcessStartInfo
         {
             FileName = "func",
@@ -224,11 +226,11 @@ internal sealed class FunctionsHostProcess : IAsyncDisposable
         startInfo.ArgumentList.Add("--verbose");
         startInfo.ArgumentList.Add("--port");
         startInfo.ArgumentList.Add(port.ToString(CultureInfo.InvariantCulture));
-        startInfo.Environment["AzureWebJobsStorage"] = AzuriteTestSupport.ConnectionString;
+        startInfo.Environment["AzureWebJobsStorage"] = storageConnectionString;
         startInfo.Environment["FUNCTIONS_WORKER_RUNTIME"] = "dotnet-isolated";
-        startInfo.Environment["ReportStorage__ConnectionString"] = AzuriteTestSupport.ConnectionString;
+        startInfo.Environment["ReportStorage__ConnectionString"] = storageConnectionString;
         startInfo.Environment["ReportStorage__ContainerName"] = containerName;
-        startInfo.Environment["ReportStatusStorage__ConnectionString"] = AzuriteTestSupport.ConnectionString;
+        startInfo.Environment["ReportStatusStorage__ConnectionString"] = storageConnectionString;
         statusTableName ??= $"reportstatuses{Guid.NewGuid():N}";
         startInfo.Environment["ReportStatusStorage__TableName"] = statusTableName;
         startInfo.Environment["Authentication__Issuer"] = AuthenticationTestSupport.Issuer;

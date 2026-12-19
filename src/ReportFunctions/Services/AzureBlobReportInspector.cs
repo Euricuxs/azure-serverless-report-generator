@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Azure;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
@@ -11,10 +12,21 @@ namespace ReportFunctions.Services;
 public sealed class AzureBlobReportInspector : IReportBlobInspector
 {
     private readonly BlobContainerClient containerClient;
+    private readonly int? pageSizeHint;
+    private readonly Func<CancellationToken, IAsyncEnumerable<BlobItem>> blobSource;
 
     public AzureBlobReportInspector(
         BlobServiceClient blobServiceClient,
         IOptions<ReportStorageOptions> options)
+        : this(blobServiceClient, options, null, null)
+    {
+    }
+
+    internal AzureBlobReportInspector(
+        BlobServiceClient blobServiceClient,
+        IOptions<ReportStorageOptions> options,
+        int? pageSizeHint,
+        Func<CancellationToken, IAsyncEnumerable<BlobItem>>? blobSource)
     {
         ArgumentNullException.ThrowIfNull(blobServiceClient);
         ArgumentNullException.ThrowIfNull(options);
@@ -24,7 +36,14 @@ public sealed class AzureBlobReportInspector : IReportBlobInspector
             throw new InvalidOperationException(string.Join(" ", errors));
         }
 
+        if (pageSizeHint is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(pageSizeHint));
+        }
+
         containerClient = blobServiceClient.GetBlobContainerClient(options.Value.ContainerName);
+        this.pageSizeHint = pageSizeHint;
+        this.blobSource = blobSource ?? EnumerateBlobsFromContainerAsync;
     }
 
     public async Task<ReportBlobScanResult> EnumerateAsync(CancellationToken cancellationToken = default)
@@ -33,11 +52,7 @@ public sealed class AzureBlobReportInspector : IReportBlobInspector
 
         try
         {
-            await foreach (var item in containerClient.GetBlobsAsync(
-                traits: BlobTraits.None,
-                states: BlobStates.None,
-                prefix: null,
-                cancellationToken: cancellationToken))
+            await foreach (var item in blobSource(cancellationToken).WithCancellation(cancellationToken))
             {
                 blobs.Add(ToDescriptor(item));
             }
@@ -95,6 +110,24 @@ public sealed class AzureBlobReportInspector : IReportBlobInspector
                 false,
                 null,
                 CreateFailure(exception, "BlobInspection"));
+        }
+    }
+
+    private async IAsyncEnumerable<BlobItem> EnumerateBlobsFromContainerAsync(
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        var query = containerClient.GetBlobsAsync(
+            traits: BlobTraits.None,
+            states: BlobStates.None,
+            prefix: null,
+            cancellationToken: cancellationToken);
+
+        await foreach (var page in query.AsPages(pageSizeHint: pageSizeHint).WithCancellation(cancellationToken))
+        {
+            foreach (var item in page.Values)
+            {
+                yield return item;
+            }
         }
     }
 

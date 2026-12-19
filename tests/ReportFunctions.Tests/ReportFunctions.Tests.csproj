@@ -16,5 +16,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\ReportFunctions\ReportFunctions.csproj" />
+    <ProjectReference Include="..\..\src\ReportReconciliationTool\ReportReconciliationTool.csproj" />
   </ItemGroup>
 </Project>

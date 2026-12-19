@@ -179,6 +179,154 @@ Stop Azurite when finished:
 ```powershell
 docker compose -f infrastructure/docker-compose.yml down
 ```
+## Phase 2.10: Final local verification runbook
+
+This runbook verifies the complete local report lifecycle without Azure credentials or cloud resources.
+
+### Start local infrastructure
+
+From the repository root:
+
+```powershell
+docker compose -f .\infrastructure\docker-compose.yml up -d
+docker compose -f .\infrastructure\docker-compose.yml ps
+```
+
+In a second PowerShell window, start the Functions Host:
+
+```powershell
+Set-Location .\src\ReportFunctions
+func start --verbose
+```
+
+Verify the anonymous health endpoint:
+
+```powershell
+Invoke-RestMethod -Method Get -Uri http://localhost:7071/api/health
+```
+
+### Create a local development JWT
+
+Use a development-only signing key. The key is supplied through the local environment in this example and is never printed by the application:
+
+```powershell
+$env:Authentication__Issuer = "AzureServerlessReportGenerator.Local"
+$env:Authentication__Audience = "AzureServerlessReportGenerator.Api"
+$env:Authentication__SigningKey = [Convert]::ToBase64String(
+    [Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+
+function ConvertTo-Base64Url([byte[]] $Bytes) {
+    ([Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_'))
+}
+
+function New-LocalJwt([string] $Subject) {
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $header = ConvertTo-Base64Url ([Text.Encoding]::UTF8.GetBytes('{"alg":"HS256","typ":"JWT"}'))
+    $payloadObject = @{
+        iss = $env:Authentication__Issuer
+        aud = $env:Authentication__Audience
+        sub = $Subject
+        nbf = $now - 60
+        exp = $now + 600
+    }
+    $payload = ConvertTo-Base64Url ([Text.Encoding]::UTF8.GetBytes(($payloadObject | ConvertTo-Json -Compress)))
+    $signingInput = "$header.$payload"
+    $hmac = [Security.Cryptography.HMACSHA256]::new(
+        [Text.Encoding]::UTF8.GetBytes($env:Authentication__SigningKey))
+    $signature = ConvertTo-Base64Url ($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($signingInput)))
+    "$signingInput.$signature"
+}
+
+$ownerToken = New-LocalJwt "user-a"
+$otherToken = New-LocalJwt "user-b"
+```
+
+### Submit, poll, and download a report
+
+```powershell
+$headers = @{ Authorization = "Bearer $ownerToken" }
+$submission = Invoke-RestMethod `
+    -Method Post `
+    -Uri http://localhost:7071/api/reports `
+    -Headers $headers `
+    -ContentType 'application/json' `
+    -Body '{"reportType":"Sales"}'
+
+$reportId = $submission.id
+$submission
+
+$status = $null
+for ($attempt = 0; $attempt -lt 60; $attempt++) {
+    $status = Invoke-RestMethod `
+        -Method Get `
+        -Uri "http://localhost:7071/api/reports/$reportId" `
+        -Headers $headers
+    if ($status.status -eq 'Completed' -or
+        $status.status -eq 'Failed' -or
+        $status.status -eq 'SubmissionFailed') {
+        break
+    }
+    Start-Sleep -Seconds 1
+}
+$status
+
+Invoke-WebRequest `
+    -Method Get `
+    -Uri "http://localhost:7071/api/reports/$reportId/download" `
+    -Headers $headers `
+    -OutFile ".\report-$reportId.csv"
+```
+
+Verify ownership enforcement with the second local identity:
+
+```powershell
+$otherHeaders = @{ Authorization = "Bearer $otherToken" }
+Invoke-WebRequest `
+    -Method Get `
+    -Uri "http://localhost:7071/api/reports/$reportId" `
+    -Headers $otherHeaders `
+    -SkipHttpErrorCheck
+
+Invoke-WebRequest `
+    -Method Get `
+    -Uri "http://localhost:7071/api/reports/$reportId/download" `
+    -Headers $otherHeaders `
+    -SkipHttpErrorCheck
+```
+
+Both cross-owner requests should return `404`.
+
+### Run reconciliation
+
+With Azurite still running:
+
+```powershell
+dotnet run --project .\src\ReportReconciliationTool -- --json
+$jsonExitCode = $LASTEXITCODE
+$jsonExitCode
+
+dotnet run --project .\src\ReportReconciliationTool --
+$humanExitCode = $LASTEXITCODE
+$humanExitCode
+```
+
+Exit codes are:
+
+- `0`: complete scan, including a complete scan with findings
+- `1`: configuration or operational failure
+- `2`: incomplete scan or cancellation
+
+Reconciliation is detection-only. It does not change Table records, Queue messages, or Blobs.
+
+### Cleanup and shutdown
+
+Stop the Functions Host with `Ctrl+C`, then stop Azurite:
+
+```powershell
+docker compose -f .\infrastructure\docker-compose.yml down
+```
+
+The generated CSV file can be removed manually after verification. Do not commit local settings, signing keys, generated reports, or test output.
 ## Visual Studio Code workflow
 
 1. Open the repository folder in VS Code.
