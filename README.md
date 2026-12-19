@@ -1,129 +1,170 @@
 # Azure Serverless Report Generator
 
-A small portfolio project for learning local, event-driven Azure Functions development with .NET 10. The current implementation accepts report requests, processes them through Azure Queue Storage, generates deterministic CSV output, and stores the generated reports in Azure Blob Storage.
+A backend/serverless .NET application that accepts authenticated report requests, processes them asynchronously with Azure Queue Storage, generates deterministic CSV output, and stores the result in Azure Blob Storage. Azure Table Storage tracks report ownership, status, and processing metadata.
 
-## Project overview
+The project is designed for **local development and portfolio demonstration** with Docker and Azurite. It does not require an Azure subscription, Azure credentials, paid services, or cloud deployment.
 
-The initial milestones verify that a .NET 10 isolated-worker Azure Functions app can run locally with Docker and Azurite, without an Azure subscription, cloud credentials, or paid services.
+## What this project demonstrates
 
-### Technology stack
+- .NET 10 and Azure Functions v4 using the isolated worker model.
+- Authenticated HTTP APIs with local HS256 JWT validation.
+- Owner-scoped report status and download access.
+- Asynchronous Queue Storage processing.
+- Deterministic CSV generation and Blob Storage persistence.
+- Table Storage status tracking with ETag-aware concurrency.
+- A 45-second application processing lease and a 60-second queue retry visibility delay.
+- Poison-queue handling after the configured dequeue limit.
+- Structured, correlated logging with safe exception metadata.
+- A read-only reconciliation CLI for detecting Table/Blob inconsistencies.
+- Unit, Azurite integration, and end-to-end Functions Host test coverage.
 
-- .NET 10 and C#
-- Azure Functions runtime v4
-- .NET isolated worker model
-- HTTP trigger
-- Docker Desktop and Docker Compose
-- Azurite for local Blob, Queue, and Table Storage emulation
-- NUnit and Moq for unit tests and Azurite integration tests
-- Visual Studio Code with the Azure Functions and C# tooling
+This is a backend/serverless project; it does not include a frontend application.
 
 ## Architecture
 
-```text
-HTTP GET /api/health
-        |
-        v
-Azure Functions v4 (.NET 10 isolated worker)
-        |
-        +-- local.settings.json -> UseDevelopmentStorage=true
-        |
-        +-- Azurite container
-             +-- Blob  : 10000
-             +-- Queue : 10001
-             +-- Table : 10002
+```mermaid
+flowchart LR
+    C[Client] -->|JWT Bearer token| API[Authenticated HTTP API]
+    API -->|Create Pending status| T[(Azure Table Storage)]
+    API -->|Enqueue ReportJob| Q[(Azure Queue Storage)]
+    Q --> W[Azure Functions queue worker]
+    W --> G[CSV generation]
+    G --> B[(Azure Blob Storage)]
+    B -->|Persist storage metadata| T
+    API --> S[Status API]
+    API --> D[Download API]
+    S --> T
+    D --> T
+    D --> B
+    R[Reconciliation CLI] -->|Read-only scan| T
+    R -->|Read-only scan| B
 ```
 
-The current pipeline accepts report submissions, enqueues report jobs, generates deterministic CSV reports, and stores them in Blob Storage. Frontend components, Azure resources, and deployment configuration remain intentionally out of scope.
+Processing flow:
+
+1. An authenticated client submits a report request.
+2. The HTTP function creates a `Pending` Table record containing the validated owner subject.
+3. The request is serialized as a JSON `ReportJob` and sent to the `report-jobs` Queue using Base64 message encoding.
+4. The Queue-triggered Functions worker claims the report with an ETag-protected processing lease.
+5. The worker generates deterministic CSV bytes and uploads `reports/{id:N}.csv` to Blob Storage.
+6. The worker records the completed Blob reference and metadata in Table Storage.
+7. The owner can query status or download the completed CSV.
+8. The reconciliation CLI independently scans Table and Blob state without changing either service.
+
+## Technology stack
+
+| Area | Technology |
+|---|---|
+| Runtime | .NET SDK 10, C# |
+| Functions | Azure Functions v4, .NET isolated worker |
+| Storage | Azure Storage Queues, Blobs, and Tables |
+| Local storage | Azurite in Docker Compose |
+| Authentication | HS256 JWT validation with `Microsoft.IdentityModel.JsonWebTokens` |
+| Testing | NUnit, NUnit3TestAdapter, Microsoft.NET.Test.Sdk, Moq |
+| Development | PowerShell, Docker Desktop, Azure Functions Core Tools v4 |
+
+The repository currently references these principal package versions:
+
+- `Microsoft.Azure.Functions.Worker` 2.52.0
+- `Microsoft.Azure.Functions.Worker.Extensions.Storage.Queues` 5.5.6
+- `Microsoft.Azure.Functions.Worker.Sdk` 2.0.7
+- `Azure.Storage.Queues` 12.24.0
+- `Azure.Storage.Blobs` 12.24.0
+- `Azure.Data.Tables` 12.11.0
+- `Microsoft.IdentityModel.JsonWebTokens` 8.3.1
+- `NUnit` 4.4.0
+- `NUnit3TestAdapter` 5.1.0
+- `Microsoft.NET.Test.Sdk` 17.10.0
+- `Moq` 4.20.72
+
+GitHub Actions uses .NET `10.0.x` and Azure Functions Core Tools `4.17.0` for its integration job. Docker Compose uses the official `mcr.microsoft.com/azure-storage/azurite` image without a repository-pinned image tag.
 
 ## Prerequisites
 
-Install or have available on Windows 11:
+For the complete local workflow on Windows, install or make available:
 
 - .NET 10 SDK
+- Docker Desktop with a running Linux-container daemon
 - Azure Functions Core Tools v4
-- Docker Desktop
-- Visual Studio Code
-- Git (optional for source control)
+- Git
+- PowerShell
 
-The repository setup was checked with .NET SDK `10.0.303`, Docker `29.5.3`, Docker Compose `v5.1.4`, and VS Code `1.149.0`. Azure Functions Core Tools was not available on the machine at setup time; install the stable v4 tooling before starting the Functions host.
-
-The recommended VS Code extensions are listed in `.vscode/extensions.json`:
+Visual Studio Code and the recommended extensions in `.vscode/extensions.json` are optional:
 
 - Azure Functions (`ms-azuretools.vscode-azurefunctions`)
 - C# Dev Kit (`ms-dotnettools.csdevkit`)
 - Container Tools (`ms-azuretools.vscode-containers`)
 - Azurite (`Azurite.azurite`)
 
-## Installation and setup
-
-Open PowerShell in the repository root:
+Verify the tools from the repository root:
 
 ```powershell
-# Confirm the .NET SDK
- dotnet --version
-
-# Confirm Azure Functions Core Tools v4
- func --version
-
-# Confirm Docker and Compose
- docker --version
- docker compose version
+dotnet --version
+func --version
+docker --version
+docker compose version
 ```
 
-If `func` is not recognized, install the stable Azure Functions Core Tools v4 using the official Windows 64-bit installer or the npm method documented by Microsoft. Do not install the v5 preview. After installation, open a new PowerShell window and run `func --version` again.
+No Azure sign-in is required.
 
-No Azure sign-in is needed for this project.
+## Local configuration
+
+The tracked example is `src/ReportFunctions/local.settings.json.example`. Create the ignored local settings file from that example, then replace the signing-key placeholder with a local development key of at least 32 bytes:
+
+```powershell
+Copy-Item .\src\ReportFunctions\local.settings.json.example .\src\ReportFunctions\local.settings.json
+[Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+```
+
+Set the generated value as `Authentication__SigningKey` in the ignored local settings file. The relevant local values are:
+
+```text
+AzureWebJobsStorage=UseDevelopmentStorage=true
+FUNCTIONS_WORKER_RUNTIME=dotnet-isolated
+ReportStorage__ConnectionString=UseDevelopmentStorage=true
+ReportStorage__ContainerName=reports
+ReportStatusStorage__ConnectionString=UseDevelopmentStorage=true
+ReportStatusStorage__TableName=reportstatuses
+Authentication__Issuer=AzureServerlessReportGenerator.Local
+Authentication__Audience=AzureServerlessReportGenerator.Api
+Authentication__SigningKey=<local-key-with-at-least-32-bytes>
+```
+
+Do not commit `local.settings.json`, signing keys, tokens, generated reports, or test output. The application does not print the signing key or connection strings.
 
 ## Start Azurite
 
 From the repository root:
 
 ```powershell
-# Start the local storage emulator in the background
-docker compose -f infrastructure/docker-compose.yml up -d
-
-# Check the container status
-docker compose -f infrastructure/docker-compose.yml ps
-
-# Follow Azurite logs when troubleshooting
-docker compose -f infrastructure/docker-compose.yml logs -f azurite
+docker compose -f .\infrastructure\docker-compose.yml up -d
+docker compose -f .\infrastructure\docker-compose.yml ps
 ```
 
-The compose file uses the official `mcr.microsoft.com/azure-storage/azurite` image, binds all three standard service ports, listens on `0.0.0.0` inside the container, and keeps data in the named `azurite-data` Docker volume.
+Azurite exposes the local services on:
 
-To stop Azurite without deleting local data:
+- Blob Storage: `127.0.0.1:10000`
+- Queue Storage: `127.0.0.1:10001`
+- Table Storage: `127.0.0.1:10002`
+
+To inspect logs:
 
 ```powershell
-docker compose -f infrastructure/docker-compose.yml down
+docker compose -f .\infrastructure\docker-compose.yml logs -f azurite
 ```
 
-## Run Azure Functions locally
+## Run the Functions host
 
-With Azurite running, start the Functions host in a second PowerShell window:
+With Azurite running, start the host from a second PowerShell window:
 
 ```powershell
 Set-Location .\src\ReportFunctions
 func start --verbose
 ```
 
-The local settings use:
+The local HTTP base URL is `http://localhost:7071` unless Core Tools selects another port.
 
-- `FUNCTIONS_WORKER_RUNTIME=dotnet-isolated`
-- `ReportStorage__ConnectionString=UseDevelopmentStorage=true` for Blob Storage
-- `ReportStorage__ContainerName=reports` for generated CSV files
-- `AzureWebJobsStorage=UseDevelopmentStorage=true`
-
-### Queue message contract
-
-Phase 1 sends report jobs to the `report-jobs` Azure Queue Storage queue. The queue client explicitly uses **Base64 message encoding**. The Azure Functions queue configuration in `host.json` also specifies `messageEncoding: "base64"` so the current Queue Trigger uses the same contract.
-
-The application serializes the job payload as JSON and lets the Azure Storage SDK perform the Base64 encoding. Consumers must not Base64-encode the JSON a second time.
-
-`local.settings.json` is ignored by Git. The safe, non-secret equivalent is checked in as `src/ReportFunctions/local.settings.json.example`.
-
-## Health endpoint
-
-With the Functions host running, call:
+Check the anonymous health endpoint:
 
 ```powershell
 Invoke-RestMethod -Method Get -Uri http://localhost:7071/api/health
@@ -139,81 +180,113 @@ Expected response:
 }
 ```
 
-The endpoint should return HTTP 200.
+## API
 
-## Build and test
+All report endpoints require a valid JWT Bearer token. The health endpoint is anonymous.
 
-From the repository root:
+### `GET /api/health`
 
-```powershell
-# Restore NuGet packages
-dotnet restore .\AzureServerlessReportGenerator.sln
+Returns HTTP `200` without authentication:
 
-# Build all projects
-dotnet build .\AzureServerlessReportGenerator.sln --configuration Release --no-restore
-
-# Run all tests (unit and Azurite integration tests)
-dotnet test .\AzureServerlessReportGenerator.sln --configuration Release --no-build
+```json
+{
+  "status": "Healthy",
+  "application": "AzureServerlessReportGenerator",
+  "runtime": ".NET 10"
+}
 ```
 
-## Test categories
+### `POST /api/reports`
 
-Unit tests do not require Azurite:
+Creates a report request. The supported report type is `Sales`.
 
-```powershell
-dotnet test .\AzureServerlessReportGenerator.sln --configuration Release --no-restore --filter "Category!=Integration"
+Request:
+
+```http
+POST /api/reports
+Authorization: Bearer <token>
+Content-Type: application/json
 ```
 
-Integration tests require the local Azurite Blob, Queue, and Table services and the Azure Functions Core Tools v4:
-
-```powershell
-docker compose -f infrastructure/docker-compose.yml up -d
-
-dotnet test .\AzureServerlessReportGenerator.sln --configuration Release --no-restore --filter "Category=Integration"
+```json
+{
+  "reportType": "Sales"
+}
 ```
 
-Integration tests use the local Azurite Blob, Queue, and Table services; when a required service is unavailable, the affected tests report a visible skip. Coverage includes Queue Storage Base64 handling, Table-backed status persistence and ETag-protected leases, successful queue consumption, retry and poison-queue routing, direct Blob uploads, byte-preserving CSV storage, content type, deterministic Blob naming and overwrite behavior, reliability transition scenarios, and Functions Host flows for queue processing and authenticated downloads. The Queue Trigger host tests start temporary local Functions hosts with local storage configuration and bounded timeouts.
+Successful response: HTTP `202 Accepted`.
 
-Stop Azurite when finished:
-
-```powershell
-docker compose -f infrastructure/docker-compose.yml down
-```
-## Phase 2.10: Final local verification runbook
-
-This runbook verifies the complete local report lifecycle without Azure credentials or cloud resources.
-
-### Start local infrastructure
-
-From the repository root:
-
-```powershell
-docker compose -f .\infrastructure\docker-compose.yml up -d
-docker compose -f .\infrastructure\docker-compose.yml ps
+```json
+{
+  "id": "<report-id>",
+  "reportType": "Sales",
+  "status": "Pending",
+  "createdAt": "<timestamp>"
+}
 ```
 
-In a second PowerShell window, start the Functions Host:
+Relevant failure responses:
 
-```powershell
-Set-Location .\src\ReportFunctions
-func start --verbose
+- `400 Bad Request` for invalid JSON, a missing report type, or a report type longer than 100 characters.
+- `401 Unauthorized` when the JWT is missing or invalid.
+- `500 Internal Server Error` when queue submission fails.
+- `503 Service Unavailable` when a confirmed queue rejection cannot be persisted as `SubmissionFailed`.
+
+### `GET /api/reports/{id}`
+
+Returns the authenticated owner’s report status. Cross-owner and ownerless legacy records are treated as not found.
+
+Successful response: HTTP `200 OK`.
+
+```json
+{
+  "id": "<report-id>",
+  "reportType": "Sales",
+  "status": "Completed",
+  "fileName": "report-<report-id>.csv",
+  "contentType": "text/csv; charset=utf-8",
+  "contentLength": 1234,
+  "createdAt": "<timestamp>",
+  "startedAt": "<timestamp>",
+  "completedAt": "<timestamp>",
+  "failureCode": null
+}
 ```
 
-Verify the anonymous health endpoint:
+Relevant responses:
 
-```powershell
-Invoke-RestMethod -Method Get -Uri http://localhost:7071/api/health
+- `400 Bad Request` for an invalid or empty report ID.
+- `401 Unauthorized` when the JWT is missing or invalid.
+- `404 Not Found` when the report does not exist or belongs to another owner.
+- `503 Service Unavailable` when Table Storage cannot be read.
+
+### `GET /api/reports/{id}/download`
+
+Streams the completed CSV as an attachment. The status record is checked before Blob access, and the authenticated owner is required.
+
+```http
+GET /api/reports/<report-id>/download
+Authorization: Bearer <token>
 ```
 
-### Create a local development JWT
+Successful response: HTTP `200 OK`, content type `text/csv; charset=utf-8`, attachment name `report-<report-id>.csv`.
 
-Use a development-only signing key. The key is supplied through the local environment in this example and is never printed by the application:
+Relevant responses:
+
+- `400 Bad Request` for an invalid or empty report ID.
+- `401 Unauthorized` when the JWT is missing or invalid.
+- `404 Not Found` when the report is missing, belongs to another owner, or the completed Blob is missing.
+- `409 Conflict` while the report is `Pending` or `Processing` (`Report is not ready.`), or when it is `Failed`/`SubmissionFailed` (`Report is not available.`).
+- `503 Service Unavailable` when the completed storage reference is invalid or storage is unavailable.
+
+## Generate a local JWT
+
+The application uses local HS256 JWT validation with the configured issuer, audience, signing key, expiration, and exact `sub` claim. For a quick local demonstration, set the values in the current PowerShell session and use this helper:
 
 ```powershell
 $env:Authentication__Issuer = "AzureServerlessReportGenerator.Local"
 $env:Authentication__Audience = "AzureServerlessReportGenerator.Api"
-$env:Authentication__SigningKey = [Convert]::ToBase64String(
-    [Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+$env:Authentication__SigningKey = "<same-local-key-used-by-the-Functions-host>"
 
 function ConvertTo-Base64Url([byte[]] $Bytes) {
     ([Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_'))
@@ -241,10 +314,15 @@ $ownerToken = New-LocalJwt "user-a"
 $otherToken = New-LocalJwt "user-b"
 ```
 
-### Submit, poll, and download a report
+Use a development-only key. Never place a real production signing key in source control or in the tracked example file.
+
+## End-to-end local demonstration
+
+After starting Azurite and the Functions host:
 
 ```powershell
 $headers = @{ Authorization = "Bearer $ownerToken" }
+
 $submission = Invoke-RestMethod `
     -Method Post `
     -Uri http://localhost:7071/api/reports `
@@ -255,19 +333,19 @@ $submission = Invoke-RestMethod `
 $reportId = $submission.id
 $submission
 
-$status = $null
 for ($attempt = 0; $attempt -lt 60; $attempt++) {
     $status = Invoke-RestMethod `
         -Method Get `
         -Uri "http://localhost:7071/api/reports/$reportId" `
         -Headers $headers
-    if ($status.status -eq 'Completed' -or
-        $status.status -eq 'Failed' -or
-        $status.status -eq 'SubmissionFailed') {
+
+    if ($status.status -in @('Completed', 'Failed', 'SubmissionFailed')) {
         break
     }
+
     Start-Sleep -Seconds 1
 }
+
 $status
 
 Invoke-WebRequest `
@@ -277,10 +355,11 @@ Invoke-WebRequest `
     -OutFile ".\report-$reportId.csv"
 ```
 
-Verify ownership enforcement with the second local identity:
+To demonstrate owner isolation, use `$otherToken` for the status and download requests. Both requests should return HTTP `404`:
 
 ```powershell
 $otherHeaders = @{ Authorization = "Bearer $otherToken" }
+
 Invoke-WebRequest `
     -Method Get `
     -Uri "http://localhost:7071/api/reports/$reportId" `
@@ -294,220 +373,153 @@ Invoke-WebRequest `
     -SkipHttpErrorCheck
 ```
 
-Both cross-owner requests should return `404`.
+## Reliability and security
 
-### Run reconciliation
+### Queue processing
 
-With Azurite still running:
+- Queue messages use Base64 encoding through both the Azure Storage Queue client and `host.json`.
+- A report is claimed with a 45-second application-level Table lease protected by an ETag.
+- An active lease prevents a competing worker from processing the same report.
+- An expired lease may be reclaimed by a later delivery.
+- Completion requires the current lease ID and an unexpired lease.
+- Queue failures are retried with the configured 60-second visibility delay.
+- After five dequeues, Azure Functions routes the message to `report-jobs-poison`.
+- Poison handling marks eligible reports as `Failed` while preserving completed, already-failed, submission-failed, and actively leased records.
+- Reprocessing the same report overwrites the same deterministic Blob name rather than creating duplicate report files.
+
+### Authentication and ownership
+
+- `POST /api/reports`, `GET /api/reports/{id}`, and the download endpoint require JWT authentication.
+- `GET /api/health` remains anonymous.
+- The validated JWT `sub` claim is stored as the report owner.
+- Status lookup is owner-scoped before Blob access.
+- Blob references are validated against the deterministic container and Blob-name contract.
+- The application does not expose SAS URLs or raw Blob URIs through the public API.
+
+### Logging
+
+Structured logs use stable EventIds, report correlation, processing attempt counts, processing duration, and allowlisted exception metadata. Application logs avoid tokens, keys, connection strings, owner IDs, queue bodies, report contents, raw exception messages, and stack traces.
+
+## Reconciliation CLI
+
+The reconciliation tool is local-only, manually invoked, and **detection-only**. It independently scans the configured Table partition and Blob container and reports findings such as:
+
+- stale `Pending` records;
+- expired processing leases;
+- invalid, missing, or mismatched completed Blob references;
+- non-completed reports with deterministic Blobs;
+- orphan or unknown-named Blobs;
+- unreadable Table records;
+- incomplete storage inspection.
+
+It does not update Table records, enqueue messages, regenerate reports, delete Blobs, or repair data.
+
+Run it from the repository root with Azurite running:
 
 ```powershell
-dotnet run --project .\src\ReportReconciliationTool -- --json
-$jsonExitCode = $LASTEXITCODE
-$jsonExitCode
-
 dotnet run --project .\src\ReportReconciliationTool --
-$humanExitCode = $LASTEXITCODE
-$humanExitCode
+dotnet run --project .\src\ReportReconciliationTool -- --json
+dotnet run --project .\src\ReportReconciliationTool -- --pending-age-minutes 30
 ```
 
-Exit codes are:
+Exit codes:
 
-- `0`: complete scan, including a complete scan with findings
-- `1`: configuration or operational failure
-- `2`: incomplete scan or cancellation
+- `0`: complete scan, whether or not findings exist;
+- `1`: configuration or operational failure;
+- `2`: incomplete scan or cancellation.
 
-Reconciliation is detection-only. It does not change Table records, Queue messages, or Blobs.
+Environment variables take precedence over values loaded from the ignored `src/ReportFunctions/local.settings.json`. The tool also supports:
 
-### Cleanup and shutdown
+```text
+ReportStorage__ConnectionString
+ReportStorage__ContainerName
+ReportStatusStorage__ConnectionString
+ReportStatusStorage__TableName
+Reconciliation__PendingAgeThresholdMinutes
+```
 
-Stop the Functions Host with `Ctrl+C`, then stop Azurite:
+Incomplete Table or Blob enumeration suppresses conclusions that cannot be proven safely. The tool never assumes that a missing queue message, missing Blob, or orphan is proven when the relevant scan is incomplete.
+
+## Build and test
+
+From the repository root:
+
+```powershell
+dotnet restore .\AzureServerlessReportGenerator.sln
+dotnet build .\AzureServerlessReportGenerator.sln --configuration Release --no-restore
+```
+
+Run the unit and non-integration tests:
+
+```powershell
+dotnet test .\AzureServerlessReportGenerator.sln `
+    --configuration Release `
+    --no-build `
+    --filter "Category!=Integration"
+```
+
+Run all tests, including integration tests:
+
+```powershell
+dotnet test .\AzureServerlessReportGenerator.sln `
+    --configuration Release `
+    --no-build
+```
+
+Integration tests use Azurite. The isolated end-to-end test additionally requires Docker and Azure Functions Core Tools v4. When local infrastructure is unavailable, integration tests may report visible skips. GitHub Actions treats skipped or incomplete integration results as a CI failure through strict TRX validation.
+
+The CI workflow has two independent concerns:
+
+- a build/unit-test job that does not depend on Docker;
+- an Azurite integration job that starts Docker, verifies the three storage services, runs the integration category, validates the TRX result, and cleans up with `always()` steps.
+
+## Latest local verification
+
+At the latest local verification on **December 19, 2026**:
+
+- Release restore completed, with an environmental `NU1900` warning because NuGet vulnerability metadata was unavailable.
+- Release build succeeded with 0 errors.
+- Non-integration tests: **241 passed, 0 failed, 0 skipped**.
+- Full suite: **241 passed, 0 failed, 32 skipped, 273 total**.
+- The 32 skipped tests are Docker/Azurite-dependent integration tests; they were not counted as passed.
+- GitHub Actions has not yet run successfully for this verification.
+- Azure deployment and provisioning have not been performed or tested.
+
+The integration suite contains 32 tests and CI requires exactly 32 executed and passed integration results. A successful local full-suite result requires the Docker daemon and the required local services to be available.
+
+## Stop local services
+
+Stop the Functions host with `Ctrl+C`, then stop Azurite:
 
 ```powershell
 docker compose -f .\infrastructure\docker-compose.yml down
 ```
 
-The generated CSV file can be removed manually after verification. Do not commit local settings, signing keys, generated reports, or test output.
-## Visual Studio Code workflow
-
-1. Open the repository folder in VS Code.
-2. Install any recommended extensions shown by VS Code.
-3. Run the `Start Azurite` task from **Terminal > Run Task**.
-4. Start the Functions host with the `Start Azure Functions` task, or run `func start --verbose` in the Functions project folder.
-5. Use the Azure Functions extension to inspect the local function.
-6. Use **Run and Debug** with `Attach to .NET Isolated Function` to attach the debugger to the worker process.
-
-## Troubleshooting
+Use `down -v` only when you also want to remove the local Azurite volume and its data:
 
 ```powershell
-# See running containers
-docker ps
-
-# Inspect Azurite logs
-docker compose -f infrastructure/docker-compose.yml logs --tail=100 azurite
-
-# Check whether the storage ports are in use
-Get-NetTCPConnection -LocalPort 10000,10001,10002 -ErrorAction SilentlyContinue
-
-# Check Functions Core Tools
-func --version
-
-# Clean and rebuild generated .NET output
-dotnet clean .\AzureServerlessReportGenerator.sln
-dotnet restore .\AzureServerlessReportGenerator.sln
-dotnet build .\AzureServerlessReportGenerator.sln
+docker compose -f .\infrastructure\docker-compose.yml down -v
 ```
 
-If the Functions host reports storage-connection errors, confirm that the Azurite container is running and that ports `10000`, `10001`, and `10002` are available. The health endpoint itself does not use a Blob, Queue, or Table binding, but the local Functions host still expects `AzureWebJobsStorage`, Blob configuration, and status-table configuration to be available.
+## Known limitations
+
+- The project is local-only and has not been deployed to Azure.
+- The local JWT design is intentionally scoped to this demonstration; it is not a production identity-provider or key-rotation solution.
+- Queue and Table operations are not transactional. The reconciliation CLI detects inconsistencies but does not automatically repair them.
+- The current report generator supports the `Sales` report type.
+- Full integration verification depends on a running Docker daemon and has not been completed in the latest local environment.
+- The CI integration-test count is intentionally strict and must be updated when the integration test set changes.
+
+## Repository layout
+
+```text
+.github/workflows/ci.yml              GitHub Actions build, unit, and integration workflow
+infrastructure/docker-compose.yml    Local Azurite services
+src/ReportFunctions/                  Azure Functions application
+src/ReportReconciliationTool/         Read-only reconciliation CLI
+tests/ReportFunctions.Tests/          Unit, integration, and end-to-end tests
+```
 
 ## Local-only and cost statement
 
-This project currently runs locally only. It has **not** been deployed to Azure. It does not create Azure resources, require an Azure subscription, require cloud credentials, use a real storage account, or use paid services. Do not run `azd up`, Azure deployment commands, or infrastructure provisioning commands for this project.
-
-## Phase 2.2: CSV generation
-
-The Queue Trigger generates CSV content for the supported `Sales` report type after deserializing, normalizing, and validating a `ReportJob`. The generated output remains a storage-neutral `GeneratedReport` containing a deterministic file name, `text/csv; charset=utf-8` content type, and UTF-8 bytes. Phase 2.3 uploads that content to the configured Blob Storage container.
-
-The sample Sales dataset contains `OrderId`, `OrderDate`, `Customer`, `Product`, `Quantity`, `UnitPrice`, and `Total` columns. CSV output uses CRLF record endings, UTF-8 without a BOM, invariant date and number formatting, empty fields for null values, and RFC-style quoting for commas, quotes, and embedded line breaks.
-
-Blob names use the deterministic form `reports/{ReportJob.Id:N}.csv`. Reprocessing the same job overwrites the same Blob rather than creating a duplicate file, which makes repeated uploads target the same object. Unsupported report types and storage failures remain subject to the Queue Trigger retry and poison-queue behavior documented under Phase 2.7.
-
-## Phase 2.3: Blob Storage integration
-
-Generated CSV reports are stored in the configured Blob Storage container through `IReportStorage` and `AzureBlobReportStorage`. The Queue Trigger does not depend directly on Azure Blob SDK types. Blob Storage configuration is validated at startup, and connection strings remain in ignored `local.settings.json` files or environment variables rather than tracked source files.
-
-The local Azurite Blob service listens on `127.0.0.1:10000`. Generated files are stored in the configured container, using the deterministic Blob name `reports/{ReportJob.Id:N}.csv`. At Phase 2.3, report generation used in-memory `byte[]` content and download endpoints were not yet implemented. Phase 2.5 subsequently introduced streamed report downloads. Report status persistence is covered by Phase 2.4.
-
-## Phase 2.4: Report status tracking
-
-Report submissions now persist status records in Azure Table Storage and can be queried with `GET /api/reports/{id}`. The local configuration uses `ReportStatusStorage__ConnectionString=UseDevelopmentStorage=true` and `ReportStatusStorage__TableName=reportstatuses`; the Azurite Table service listens on port `10002`.
-
-Statuses are `Pending`, `Processing`, `Completed`, `Failed`, and `SubmissionFailed`. Queue processing claims a 45-second Table Storage lease using ETags. This lease is application-level processing state; it is not the Queue Storage message invisibility duration. The fixed lease is not renewed, and the current Sales report workload is expected to complete within the lease. An unexpired lease prevents another worker from claiming the report; after expiration, a later queue delivery may reclaim it. Completion requires the current lease ID and an unexpired lease, so a stale worker cannot complete a newer attempt.
-
-The Queue Trigger configuration in `src/ReportFunctions/host.json` sets `queues.visibilityTimeout` to `00:01:00` and `maxDequeueCount` to `5`. `visibilityTimeout` is the delay before the host retries a failed invocation; it is not the normal message invisibility duration while a function is running. Queue Storage controls message visibility during execution. If the Functions host crashes, the message becomes eligible again according to Queue Storage visibility behavior because the host cannot apply its failure retry delay. After the configured dequeue limit is reached, the Azure Functions runtime moves the message to `report-jobs-poison`, where the poison trigger handles its report status.
-
-Poison status transitions use ETag-protected Table updates. If an update conflicts, the repository rereads the current entity before deciding whether to retry, with a maximum of three attempts. `Completed`, `Failed`, and `SubmissionFailed` remain unchanged; an active `Processing` lease is preserved; an expired `Processing` record or a `Pending` record may be marked `Failed`. A missing status record is logged and acknowledged without creating an entity. If a poison message finds a newer active processing lease, it is acknowledged without changing the report; the active main-queue attempt remains responsible for its own retry or completion. A persistent ETag conflict is propagated as a retryable poison-trigger failure. Other Table Storage failures also propagate so the host can retry the invocation. Malformed messages or messages without a usable report ID are logged and acknowledged.
-
-A report becomes `Completed` only after the deterministic Blob upload and Table status update succeed. If Blob upload succeeds but Table completion persistence fails, the function invocation fails and the queue retry repeats generation and uploads to the same deterministic Blob name, overwriting that Blob. If retries are exhausted, poison handling marks the report `Failed` when its current state is eligible. The Blob may remain as an orphan; Blob existence alone does not change a `Failed` report to `Completed`, and the download API refuses reports whose status is not `Completed`.
-
-Queue submission classification is operation-based: failures while `CreateIfNotExistsAsync` runs are confirmed rejections because `SendMessageAsync` has not started, while every failure from `SendMessageAsync` is treated as ambiguous because an HTTP status alone cannot prove that the message was not accepted. Timeouts, network failures, and exceptions without an HTTP status are therefore ambiguous during message send. Caller cancellation is propagated. `POST /api/reports` writes `Pending` before queue submission. A confirmed queue rejection is recorded as `SubmissionFailed`; an ambiguous queue outcome remains `Pending` because the message may have been accepted. Table and Queue operations are not transactional, and idempotency, automatic reconciliation, authentication, SAS URLs, and report downloads are not part of this phase.
-## Phase 2.5: Report Download API
-
-Completed reports can be downloaded with:
-
-```text
-GET /api/reports/{id}/download
-```
-
-The endpoint first reads the report status from Table Storage and only retrieves the Blob when the status is `Completed`. The CSV is streamed from Blob Storage as an attachment using the deterministic filename `report-{id:N}.csv` and content type `text/csv; charset=utf-8`.
-
-Response behavior:
-
-- `200` when the completed report Blob exists.
-- `400` when the report ID is invalid or empty.
-- `404` when the report does not exist or a completed report's Blob is missing.
-- `409` when the report is `Pending` or `Processing`, returning `{ "error": "Report is not ready." }`.
-- `409` when the report is `Failed` or `SubmissionFailed`, returning `{ "error": "Report is not available." }`.
-- `503` when Table Storage or Blob Storage is temporarily unavailable.
-
-Example request:
-
-```powershell
-Invoke-WebRequest -Method Get -Uri "http://localhost:7071/api/reports/{id}/download" -OutFile .\report.csv
-```
-
-Before Phase 2.6 this endpoint was anonymous. Phase 2.6 now requires a valid JWT and verifies report ownership before any Blob access. The endpoint does not generate SAS URLs or expose Blob URIs.
-## Phase 2.6: Authentication and report ownership
-
-Protected report endpoints use local JWT Bearer authentication with HS256. The Functions worker validates the token in custom isolated-worker middleware, stores the validated identity in the invocation `FunctionContext.Items`, and requires the exact `sub` claim as the report owner.
-
-Required local settings are:
-
-```text
-Authentication__Issuer=AzureServerlessReportGenerator.Local
-Authentication__Audience=AzureServerlessReportGenerator.Api
-Authentication__SigningKey=<local-key-with-at-least-32-bytes>
-```
-
-Do not put a real signing key in source control or in `local.settings.json.example`. Generate a development-only key locally, for example:
-
-```powershell
-[Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
-```
-
-The following endpoints require a valid JWT:
-
-```text
-POST /api/reports
-GET  /api/reports/{id}
-GET  /api/reports/{id}/download
-```
-
-`GET /api/health` remains anonymous and is the only HTTP Function excluded from authentication. Queue and poison-queue triggers are internal worker invocations and do not require JWT authentication.
-
-Every new report stores the exact validated JWT `sub` claim as `OwnerId` in Table Storage. Status and download requests return `404` when the report is missing, owned by another user, or is a legacy record without `OwnerId`. Ownership is checked before Blob Storage access. Existing legacy records are not automatically migrated or assigned to a user.
-
-The local HS256 configuration is intentionally limited to this local project scope. It is not a complete production identity-provider or key-rotation design.
-
-## Phase 2.7: Reliability and failure recovery
-
-Queue retry timing, the independent Table processing lease, poison transitions, ETag conflict handling, and Blob/Table partial-failure behavior are described above. Phase 2.7 retains the existing queue contract, deterministic Blob naming, and local Azurite-based workflow.
-
-## Phase 2.8: Observability and structured logging
-
-The application uses the standard .NET `ILogger<T>` infrastructure with a centralized event catalog in `src/ReportFunctions/Logging/ReportLog.cs`. Important lifecycle events use stable EventIds in the `2800`-`2820` range and structured named properties.
-
-`ReportJobId` is the primary correlation value and is included explicitly on important report lifecycle events. Logging scopes are supplemental only; report correlation does not depend on scopes appearing in Functions Host console output. Processing logs use the persisted Table `AttemptCount` and measure `ProcessingDurationMs` from successful processing claim through completion or failure.
-
-Application-generated failure logs use allowlisted metadata such as exception type, Azure status code, sanitized error code, failure category, storage operation, and queue stage. They do not log exception messages, `Exception.ToString()`, inner exception messages, raw responses, request URIs or headers, connection strings, tokens, SAS values, report contents, queue messages, or stack traces as structured properties. Queue-trigger exceptions are still rethrown unchanged so the Functions Host can apply its existing retry and poison-queue behavior. Functions Host diagnostics remain outside complete application control.
-
-Expected client-side HTTP rejections are not logged at Warning or Error by default. Missing completed Blobs are Warning-level consistency failures; storage dependency failures are Error-level. Authentication diagnostics remain Debug-level and do not include tokens, claims, headers, or owner identities. Phase 2.8 does not add cloud monitoring, deployment, new packages, new correlation IDs, or queue-contract changes.
-
-## Phase 2.9: Reconciliation and recovery
-
-Phase 2.9 adds a local-only, manually invoked, detection-only reconciliation tool. It scans the configured report status Table partition and report Blob container, compares the independently observed state, and prints a sanitized report. It does not repair inconsistencies.
-
-Start Azurite before running the tool:
-
-```powershell
-docker compose -f infrastructure/docker-compose.yml up -d
-dotnet run --project .\src\ReportReconciliationTool --
-```
-
-The tool reads environment variables using the existing configuration names. It also reads the ignored `src/ReportFunctions/local.settings.json` `Values` object when present, without modifying or printing its values. Environment variables take precedence. The dedicated settings are:
-
-```text
-ReportStorage__ConnectionString=UseDevelopmentStorage=true
-ReportStorage__ContainerName=reports
-ReportStatusStorage__ConnectionString=UseDevelopmentStorage=true
-ReportStatusStorage__TableName=reportstatuses
-Reconciliation__PendingAgeThresholdMinutes=15
-```
-
-For local convenience, the tool falls back to `AzureWebJobsStorage`, the `reports` container, and the `reportstatuses` Table when dedicated values are not present. A pending-age override can also be supplied on the command line:
-
-```powershell
-dotnet run --project .\src\ReportReconciliationTool -- --pending-age-minutes 30
-# Optional machine-readable output:
-dotnet run --project .\src\ReportReconciliationTool -- --json
-```
-
-A complete scan exits with code `0`, even when findings are present. An incomplete scan exits with code `2`; an operational or configuration failure exits with code `1`. Cancellation also returns code `2`.
-
-The supported findings are:
-
-- `PendingMayBeStuck`: a `Pending` record is older than the configured 15-minute default threshold. This does not prove that a Queue message is absent because Queue and Table operations are not transactional and a message may be invisible or delayed.
-- `ExpiredProcessingLease`: a persisted `Processing` lease has expired. Existing Queue retry and lease-reclamation behavior remains responsible for recovery; the tool does not clear or replace the lease.
-- `CompletedBlobMissing`: a completed Blob scan established that the deterministic Blob for a `Completed` report is absent.
-- `CompletedBlobReferenceInvalid`: a `Completed` record does not reference the configured container and `reports/{id:N}.csv` name.
-- `CompletedBlobContentTypeMismatch` and `CompletedBlobLengthMismatch`: completed Table metadata differs from the observed Blob properties.
-- `NonCompletedReportHasBlob`: a deterministic Blob exists for a report that is not `Completed`. An active Processing lease may make this normal during completion; Blob presence alone never promotes the report to `Completed`.
-- `OrphanBlobCandidate`: a deterministic Blob has no matching Table record after both scans completed. It is a candidate only; the tool never deletes it.
-- `UnknownBlobName`: a Blob in the configured report container does not follow the deterministic report naming contract.
-- `StatusRecordUnreadable`: a Table entity could not be converted using the existing status conventions.
-- `InspectionIncomplete`: Table or Blob enumeration did not complete.
-
-Table and Blob scans are not atomic. Missing-Blob conclusions are suppressed when Blob enumeration is incomplete. Orphan conclusions are suppressed when either the Table or Blob scan is incomplete. Storage failures are reported as incomplete inspection rather than being treated as missing records or missing Blobs. Malformed Table entities are surfaced and make the Table scan incomplete.
-
-The reconciliation operation is read-only: it does not update Table status, enqueue Queue messages, regenerate reports, delete or overwrite Blobs, or add a persistence table. It does not replace the existing 45-second processing lease, 60-second Queue retry timing, maximum dequeue count, poison-queue handling, deterministic Blob overwrite behavior, JWT validation, or owner authorization. No public administration endpoint or Timer trigger was added.
-
-Structured reconciliation EventIds use the `2830`-`2834` range. Logs and console output omit owner identities, tokens, connection strings, SAS values, Blob URI query strings, Queue message bodies, report contents, raw exception messages, and stack traces. Findings can be repeated by later scans; Phase 2.9 intentionally does not persist reconciliation history.
+This project currently runs locally only. It does not require an Azure subscription, Azure credentials, a real storage account, paid services, deployment commands, or provisioned cloud infrastructure. Do not run `azd up` or Azure provisioning commands for this project.
